@@ -7,9 +7,16 @@ Tests:
   3. Edge cases: all-zero heatmaps, completely mismatched masks, identical masks
   4. Phase-aligned temporal slice interpolation in evaluate_xai_fidelity
 """
+import os
+import sys
+
 import numpy as np
 import torch
 import torch.nn as nn
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from src.metrics.explainability import GradCAM3D
 from src.metrics.iou import (
@@ -237,5 +244,31 @@ def test_lvef_estimator_pipeline(tmp_path=None):
             os.remove(ckpt_path)
         if os.path.exists(video_path):
             os.remove(video_path)
+
+
+if __name__ == "__main__":
+    import inspect
+    import traceback
+
+    test_functions = [
+        (name, fn)
+        for name, fn in inspect.getmembers(sys.modules[__name__], inspect.isfunction)
+        if name.startswith("test_")
+    ]
+
+    passed = 0
+    failed = 0
+    for name, fn in test_functions:
+        try:
+            fn()
+            print(f"[PASS] {name}")
+            passed += 1
+        except Exception:
+            print(f"[FAIL] {name}")
+            traceback.print_exc()
+            failed += 1
+
+    print(f"\nSummary: {passed}/{len(test_functions)} passed, {failed} failed")
+    sys.exit(0 if failed == 0 else 1)
 
 

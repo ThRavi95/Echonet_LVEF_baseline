@@ -61,7 +61,10 @@ class LVEFEstimator:
         self.report_generator = ClinicalReportGenerator()
 
         self.model = EchoNetR2Plus1D(pretrained=False, dropout_rate=0.0)
-        ckpt = torch.load(checkpoint_path, map_location=self.device)
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(checkpoint_path, map_location=self.device)
         state = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
 
         # Strip DataParallel module prefixes if present

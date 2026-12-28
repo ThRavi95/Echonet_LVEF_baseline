@@ -245,7 +245,10 @@ class BaselineTrainer:
 
     def _load_resume_checkpoint(self, resume_path: str) -> Tuple[int, int]:
         """Restore trainer state from checkpoint and return (start_epoch, epochs_no_improve)."""
-        ckpt = torch.load(resume_path, map_location=self.device, weights_only=False)
+        try:
+            ckpt = torch.load(resume_path, map_location=self.device, weights_only=False)
+        except TypeError:
+            ckpt = torch.load(resume_path, map_location=self.device)
         self.model.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt and ckpt["optimizer_state_dict"] is not None:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])

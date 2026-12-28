@@ -120,7 +120,10 @@ def load_model_checkpoint(checkpoint_path: str, device: torch.device) -> nn.Modu
         )
 
     model = EchoNetR2Plus1D(pretrained=False)
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    try:
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    except TypeError:
+        checkpoint = torch.load(checkpoint_path, map_location=device)
 
     # Resolve state_dict structure
     if isinstance(checkpoint, dict):

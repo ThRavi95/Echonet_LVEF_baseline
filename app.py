@@ -15,14 +15,17 @@ import base64
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.cm as cm
 import numpy as np
 from PIL import Image
 
@@ -86,7 +89,11 @@ def _render_gradcam_gif(
     duration_ms: int = 55,
 ) -> str:
     T, H, W, _ = raw_frames.shape
-    jet_map = cm.get_cmap("jet")
+    if hasattr(matplotlib, "colormaps"):
+        jet_map = matplotlib.colormaps["jet"]
+    else:
+        import matplotlib.cm as cm
+        jet_map = cm.get_cmap("jet")
     pil_frames = []
 
     for t in range(T):
@@ -488,6 +495,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     line-height: 1.5;
   }
 
+  /* Results Cineloop Preview */
+  .results-preview {
+    display: none;
+    justify-content: center;
+    padding: 4px 0;
+  }
+
   /* Expandable Explainability */
   .xai-section {
     border-top: 1px solid var(--border);
@@ -672,6 +686,14 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- Action Alert (if any) -->
     <div id="alertWrapper"></div>
 
+    <!-- Analyzed Cineloop Preview -->
+    <div class="results-preview" id="outRawPreview">
+      <div class="cineloop-viewport">
+        <img id="outRawImg" class="cineloop-img" alt="Analyzed Cineloop">
+        <div class="cineloop-tag">Analyzed A4C Cineloop</div>
+      </div>
+    </div>
+
     <!-- Diagnostic Narrative -->
     <div class="diag-box">
       <div class="diag-title">ASE / EACVI Diagnostic Classification</div>
@@ -832,6 +854,23 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
+    // 6. Raw Cineloop Preview
+    const previewWrapper = document.getElementById('outRawPreview');
+    const previewImg = document.getElementById('outRawImg');
+    if (data.raw_gif) {
+      previewImg.src = "data:image/gif;base64," + data.raw_gif;
+      previewWrapper.style.display = 'flex';
+      document.getElementById('xaiRawImg').src = "data:image/gif;base64," + data.raw_gif;
+    } else {
+      previewImg.removeAttribute('src');
+      previewWrapper.style.display = 'none';
+    }
+
+    // Reset stale XAI overlay on new prediction
+    document.getElementById('xaiViewer').style.display = 'none';
+    isXaiOpen = false;
+    document.getElementById('btnToggleXai').innerText = "👁️ View 3D Spatiotemporal Attention (Grad-CAM)";
+
     // Scroll to results smoothly
     card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
@@ -879,6 +918,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   function resetUI() {
     document.getElementById('resultsCard').style.display = 'none';
+    document.getElementById('outRawPreview').style.display = 'none';
+    document.getElementById('outRawImg').removeAttribute('src');
     document.getElementById('xaiViewer').style.display = 'none';
     isXaiOpen = false;
     document.getElementById('btnToggleXai').innerText = "👁️ View 3D Spatiotemporal Attention (Grad-CAM)";
@@ -933,6 +974,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 # HTTP Server Handler
 # ---------------------------------------------------------------------------
 _UPLOAD_STORE: dict = {}
+_UPLOAD_LOCK = threading.Lock()
+_ESTIMATOR_LOCK = threading.Lock()
 estimator: LVEFEstimator = None
 
 
@@ -946,6 +989,15 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json_body(self) -> dict:
+        content_length_hdr = self.headers.get("Content-Length")
+        if content_length_hdr is None:
+            return {}
+        length = int(content_length_hdr)
+        if length <= 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
@@ -955,6 +1007,8 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(html)))
             self.end_headers()
             self.wfile.write(html)
+        elif parsed.path == "/api/samples":
+            self._handle_list_samples()
         elif parsed.path == "/api/random_sample":
             self._handle_random_sample()
         else:
@@ -973,6 +1027,11 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def _handle_list_samples(self) -> None:
+        test_dir = os.path.join(REPO_ROOT, "data", "test_videos")
+        samples = list_test_videos(test_dir)
+        self._send_json({"samples": samples, "count": len(samples)})
+
     def _handle_random_sample(self) -> None:
         sample_path = get_random_sample_video()
         if not sample_path or not os.path.exists(sample_path):
@@ -989,76 +1048,153 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             self._send_json({"filename": fname, "gif": "", "warning": str(exc)})
 
     def _handle_upload(self) -> None:
-        import cgi
         content_type = self.headers.get("Content-Type", "")
-        if "multipart/form-data" not in content_type:
+        if "multipart/form-data" not in content_type.lower():
             self._send_json({"error": "Expected multipart/form-data"}, 400)
             return
 
-        fs = cgi.FieldStorage(
-            fp=self.rfile,
-            headers=self.headers,
-            environ={"REQUEST_METHOD": "POST", "CONTENT_TYPE": content_type},
-        )
-        file_item = fs["video"]
-        if not file_item.filename:
+        content_length_hdr = self.headers.get("Content-Length")
+        if content_length_hdr is None:
+            self._send_json({"error": "Missing Content-Length header"}, 400)
+            return
+        try:
+            content_length = int(content_length_hdr)
+        except ValueError:
+            self._send_json({"error": "Invalid Content-Length header"}, 400)
+            return
+        if content_length <= 0:
+            self._send_json({"error": "Empty upload body"}, 400)
+            return
+
+        body = self.rfile.read(content_length)
+        header_bytes = (
+            f"Content-Type: {content_type}\r\n"
+            "MIME-Version: 1.0\r\n\r\n"
+        ).encode("latin-1")
+        msg = BytesParser(policy=policy.default).parsebytes(header_bytes + body)
+        if not msg.is_multipart():
+            self._send_json({"error": "Invalid multipart/form-data payload"}, 400)
+            return
+
+        fname = ""
+        raw_bytes = None
+        for part in msg.iter_parts():
+            if part.get_content_disposition() != "form-data":
+                continue
+            field_name = part.get_param("name", header="content-disposition")
+            if field_name == "video":
+                part_filename = part.get_filename() or ""
+                fname = os.path.basename(part_filename)
+                raw_bytes = part.get_payload(decode=True)
+                break
+
+        if not fname or raw_bytes is None:
             self._send_json({"error": "No file uploaded"}, 400)
             return
 
-        raw_bytes = file_item.file.read()
-        fname = os.path.basename(file_item.filename)
-        _UPLOAD_STORE[fname] = raw_bytes
+        with _UPLOAD_LOCK:
+            _UPLOAD_STORE[fname] = raw_bytes
 
         # Only return status - no upfront video sample shown for upload mode
         self._send_json({"status": "ok", "filename": fname})
 
-    def _resolve_video_path(self, fname: str) -> str:
+    def _resolve_video_path(self, fname: str) -> tuple:
+        safe_name = os.path.basename(fname)
+        if not safe_name:
+            raise FileNotFoundError("Video filename is required.")
+
         # Check in test_videos directory
         test_dir = os.path.join(REPO_ROOT, "data", "test_videos")
-        candidate = os.path.join(test_dir, fname)
+        candidate = os.path.join(test_dir, safe_name)
         if os.path.exists(candidate):
-            return candidate
+            return candidate, None
 
-        stem = os.path.splitext(fname)[0]
+        stem = os.path.splitext(safe_name)[0]
         candidate_npy = os.path.join(test_dir, f"{stem}.npy")
         if os.path.exists(candidate_npy):
-            return candidate_npy
+            return candidate_npy, None
 
-        # Check in upload store
-        if fname in _UPLOAD_STORE:
-            tmp_path = os.path.join(tempfile.gettempdir(), fname)
-            with open(tmp_path, "wb") as f:
-                f.write(_UPLOAD_STORE[fname])
-            return tmp_path
+        # Check in upload store (write isolated temp file under lock)
+        with _UPLOAD_LOCK:
+            raw_bytes = _UPLOAD_STORE.get(safe_name)
+            if raw_bytes is not None:
+                tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
+                tmp_path = os.path.join(tmp_dir, safe_name)
+                with open(tmp_path, "wb") as f:
+                    f.write(raw_bytes)
+                return tmp_path, tmp_dir
 
-        raise FileNotFoundError(f"Video file '{fname}' not found.")
+        raise FileNotFoundError(f"Video file '{safe_name}' not found.")
 
     def _handle_predict(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length).decode("utf-8"))
-        fname = body.get("filename", "")
-
         try:
-            target_path = self._resolve_video_path(fname)
-            result = estimator.predict(target_path)
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            return
+
+        fname = body.get("filename", "")
+        if not fname:
+            self._send_json({"error": "Missing filename"}, 400)
+            return
+
+        tmp_dir = None
+        try:
+            target_path, tmp_dir = self._resolve_video_path(fname)
+            with _ESTIMATOR_LOCK:
+                result = estimator.predict(target_path)
+
+            cfg = getattr(estimator, "cfg", None)
+            num_frames = cfg.num_frames if cfg is not None else 32
+            stride = cfg.frame_stride if cfg is not None else 2
+            target_size = cfg.image_size if cfg is not None else 112
+            mean = cfg.mean if cfg is not None else 0.12
+            std = cfg.std if cfg is not None else 0.18
+
+            clip = load_video_clip(
+                target_path,
+                start_frame=0,
+                num_frames=num_frames,
+                stride=stride,
+                target_size=target_size,
+                mean=mean,
+                std=std,
+            )
+            clip_unnorm = np.clip(clip * std + mean, 0.0, 1.0)
+            result["raw_gif"] = _render_raw_gif(clip_unnorm, duration_ms=55)
             self._send_json(result)
+        except FileNotFoundError as exc:
+            self._send_json({"error": str(exc)}, 404)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            if tmp_dir:
+                with _UPLOAD_LOCK:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _handle_explain(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length).decode("utf-8"))
-        fname = body.get("filename", "")
-
         try:
-            target_path = self._resolve_video_path(fname)
-            raw_frames, heatmap_3d, clip_ef = estimator.explain(target_path, start_frame=0)
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
+            return
+
+        fname = body.get("filename", "")
+        if not fname:
+            self._send_json({"error": "Missing filename"}, 400)
+            return
+
+        tmp_dir = None
+        try:
+            target_path, tmp_dir = self._resolve_video_path(fname)
+            with _ESTIMATOR_LOCK:
+                raw_frames, heatmap_3d, clip_ef = estimator.explain(target_path, start_frame=0)
             raw_gif = _render_raw_gif(raw_frames, duration_ms=55)
             xai_gif = _render_gradcam_gif(raw_frames, heatmap_3d, alpha=0.5, duration_ms=55)
 
             report_gen = ClinicalReportGenerator()
             report_dict = report_gen.generate_report(
-                patient_id=fname,
+                patient_id=os.path.basename(fname),
                 predicted_ef=clip_ef,
             )
 
@@ -1075,8 +1211,14 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
                 "xai_gif": xai_gif,
             }
             self._send_json(response_data)
+        except FileNotFoundError as exc:
+            self._send_json({"error": str(exc)}, 404)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
+        finally:
+            if tmp_dir:
+                with _UPLOAD_LOCK:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def log_message(self, fmt, *args):
         pass
@@ -1091,7 +1233,7 @@ def run_server(port: int = 8501, checkpoint_arg: str = "") -> None:
     print(f"[*] Initializing LVEFEstimator from: {checkpoint_path}")
     estimator = LVEFEstimator(checkpoint_path=checkpoint_path)
 
-    server = HTTPServer(("127.0.0.1", port), MinimalClinicalHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), MinimalClinicalHandler)
     print("=" * 65)
     print("  CARDIOAI · MINIMALIST CLINICAL LVEF WORKSTATION")
     print(f"  -> Local Web UI:    http://127.0.0.1:{port}")

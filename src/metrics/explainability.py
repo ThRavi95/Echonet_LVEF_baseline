@@ -266,7 +266,7 @@ class GradCAM3D:
         Returns:
             (T, H, W, 3) uint8 array of blended RGB frames ready for video export.
         """
-        import matplotlib.cm as cm
+        import matplotlib
 
         if isinstance(heatmap, torch.Tensor):
             heatmap_np = heatmap.detach().cpu().numpy()
@@ -281,7 +281,11 @@ class GradCAM3D:
                 video_np = video_np.clip(0, 255).astype(np.uint8)
 
         t_dim, h_dim, w_dim = heatmap_np.shape
-        cmap = cm.get_cmap(colormap)
+        if hasattr(matplotlib, "colormaps"):
+            cmap = matplotlib.colormaps[colormap]
+        else:
+            import matplotlib.cm as cm
+            cmap = cm.get_cmap(colormap)
 
         blended_frames = []
         for t in range(t_dim):
