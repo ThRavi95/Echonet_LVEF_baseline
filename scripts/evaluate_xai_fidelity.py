@@ -589,7 +589,9 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
 
         # Run 3D Grad-CAM
         try:
-            heatmap_3d, pred_ef = grad_cam.generate_heatmap_with_prediction(video_tensor)
+            heatmap_3d, pred_ef = grad_cam.generate_heatmap_with_prediction(
+                video_tensor, cam_mode=args.cam_mode
+            )
         except Exception:
             skipped_count += 1
             continue

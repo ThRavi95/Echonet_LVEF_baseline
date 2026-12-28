@@ -36,9 +36,9 @@ class GradCAM3D:
                       If None, automatically resolves `model.layer4`,
                       `model.backbone.layer4`, or `model.get_last_conv_layer()`.
         cam_mode: Activation polarity mode for continuous regression Grad-CAM:
-                  - "relu": F.relu(weighted_cam) (positive gradients only, baseline)
-                  - "abs": torch.abs(weighted_cam) (bidirectional magnitude)
-                  - "neg_relu": F.relu(-weighted_cam) (negative gradients only)
+                  - "relu": F.relu(sum(mean(grad) * act)) (positive gradients only, baseline)
+                  - "abs": sum(mean(|grad|) * |act|) (bidirectional magnitude before pooling/weighting)
+                  - "neg_relu": F.relu(-sum(mean(grad) * act)) (negative gradients only)
     """
 
     VALID_CAM_MODES = ("relu", "abs", "neg_relu")
@@ -258,21 +258,22 @@ class GradCAM3D:
         activations = self.activations
         gradients = self.gradients
 
-        # 1. Global average pooling of gradients across spatiotemporal dimensions (T', H', W')
-        # weights shape: (1, C, 1, 1, 1)
-        weights = torch.mean(gradients, dim=(2, 3, 4), keepdim=True)
-
-        # 2. Weighted combination of forward activation maps across channel dimension C
-        # cam shape: (1, 1, T', H', W')
-        cam = torch.sum(weights * activations, dim=1, keepdim=True)
-
-        # 3. Apply activation polarity mode for continuous regression Grad-CAM
-        if active_mode == "relu":
-            cam = F.relu(cam)
-        elif active_mode == "abs":
-            cam = torch.abs(cam)
-        elif active_mode == "neg_relu":
-            cam = F.relu(-cam)
+        # 1-3. Pool gradients, weight activations, and apply polarity mode
+        if active_mode == "abs":
+            # Take absolute value of gradients and activations BEFORE pooling
+            # and channel weighting so opposing signs cannot cancel out
+            # (e.g. negative FC weights in layer4 or sign-mixed layer3 maps).
+            weights = torch.mean(torch.abs(gradients), dim=(2, 3, 4), keepdim=True)
+            cam = torch.sum(weights * torch.abs(activations), dim=1, keepdim=True)
+        else:
+            # Global average pooling of signed gradients across (T', H', W')
+            weights = torch.mean(gradients, dim=(2, 3, 4), keepdim=True)
+            # Weighted combination of forward activation maps across channel C
+            cam = torch.sum(weights * activations, dim=1, keepdim=True)
+            if active_mode == "relu":
+                cam = F.relu(cam)
+            elif active_mode == "neg_relu":
+                cam = F.relu(-cam)
 
         # 4. Spatiotemporal trilinear upsampling back to original input resolution (T, H, W)
         cam = F.interpolate(

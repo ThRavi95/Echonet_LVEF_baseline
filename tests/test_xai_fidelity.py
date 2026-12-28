@@ -352,6 +352,38 @@ def test_gradcam3d_cam_modes_and_layer_resolution():
         assert float(hm_a.max()) == 1.0 and float(hm_n.max()) == 1.0
         assert torch.allclose(hm_a, hm_n, atol=1e-5)
 
+    # Anti-cancellation check: opposing-sign channels where post-sum abs(sum(w*A))
+    # would collapse to relu, while pre-pooling/weighting abs preserves both channels.
+    class _OpposingChannelsModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer4 = nn.Conv3d(3, 2, kernel_size=1, bias=False)
+            with torch.no_grad():
+                self.layer4.weight.zero_()
+                self.layer4.weight[0, 0, 0, 0, 0] = 1.0
+                self.layer4.weight[1, 1, 0, 0, 0] = 1.0
+            self.fc_w = nn.Parameter(torch.tensor([2.0, -1.0]))
+
+        def forward(self, x):
+            feat = self.layer4(x)
+            pooled = feat.mean(dim=(2, 3, 4))  # (B, 2)
+            return (pooled * self.fc_w).sum(dim=1)
+
+    opp_model = _OpposingChannelsModel()
+    opp_vid = torch.zeros(1, 3, 4, 8, 8)
+    opp_vid[0, 0] = 1.0            # positive channel dominates everywhere
+    opp_vid[0, 1, :, :4, :] = 1.0  # negative channel active in top half (net sum: 2-1=1 > 0)
+    with GradCAM3D(model=opp_model, target_layer="layer4", cam_mode="relu") as gco:
+        hm_r_opp = gco.generate_heatmap(opp_vid, cam_mode="relu")
+        hm_a_opp = gco.generate_heatmap(opp_vid, cam_mode="abs")
+        hm_n_opp = gco.generate_heatmap(opp_vid, cam_mode="neg_relu")
+        # Top half has higher magnitude under pre-weighting abs (2*1 + 1*1 = 3 vs 2*1 = 2)
+        # while bottom half is higher under relu (2*1 = 2 vs 2*1 - 1*1 = 1).
+        assert float(hm_r_opp[:, 0, 0].mean()) < float(hm_r_opp[:, 6, 0].mean())
+        assert float(hm_a_opp[:, 0, 0].mean()) > float(hm_a_opp[:, 6, 0].mean())
+        assert float(hm_n_opp.max()) == 0.0
+        assert not torch.allclose(hm_r_opp, hm_a_opp)
+
     # Invalid cam_mode must raise ValueError
     try:
         GradCAM3D(model=model, target_layer="layer4", cam_mode="invalid")
