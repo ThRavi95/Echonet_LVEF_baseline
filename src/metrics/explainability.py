@@ -30,17 +30,31 @@ class GradCAM3D:
 
     Args:
         model: Trained PyTorch 3D CNN / spatiotemporal model (e.g. EchoNetR2Plus1D).
-        target_layer: The target convolutional layer/module to hook into. If None,
-                      automatically resolves `model.layer4`, `model.backbone.layer4`,
-                      or calls `model.get_last_conv_layer()`.
+        target_layer: The target convolutional layer/module to hook into. Supports
+                      explicit nn.Module or layer name strings such as "layer4"
+                      (default) and "layer3" (8x14x14 spatiotemporal resolution).
+                      If None, automatically resolves `model.layer4`,
+                      `model.backbone.layer4`, or `model.get_last_conv_layer()`.
+        cam_mode: Activation polarity mode for continuous regression Grad-CAM:
+                  - "relu": F.relu(weighted_cam) (positive gradients only, baseline)
+                  - "abs": torch.abs(weighted_cam) (bidirectional magnitude)
+                  - "neg_relu": F.relu(-weighted_cam) (negative gradients only)
     """
+
+    VALID_CAM_MODES = ("relu", "abs", "neg_relu")
 
     def __init__(
         self,
         model: nn.Module,
         target_layer: Optional[Union[nn.Module, str]] = None,
+        cam_mode: str = "relu",
     ) -> None:
+        if cam_mode not in self.VALID_CAM_MODES:
+            raise ValueError(
+                f"Unsupported cam_mode '{cam_mode}'. Expected one of {self.VALID_CAM_MODES}."
+            )
         self.model = model
+        self.cam_mode = cam_mode
         self.target_layer = self._resolve_target_layer(target_layer)
 
         self.activations: Optional[torch.Tensor] = None
@@ -59,23 +73,31 @@ class GradCAM3D:
             return target_layer
 
         if isinstance(target_layer, str):
-            curr: Any = self.model
-            for part in target_layer.split("."):
-                if not hasattr(curr, part):
-                    raise AttributeError(
-                        f"Model does not contain submodule path '{target_layer}' (failed at '{part}')."
-                    )
-                curr = getattr(curr, part)
-            if not isinstance(curr, nn.Module):
-                raise TypeError(f"Resolved target '{target_layer}' is not an nn.Module.")
-            return curr
+            parts = target_layer.split(".")
+            roots = [self.model]
+            if hasattr(self.model, "backbone") and isinstance(self.model.backbone, nn.Module):
+                roots.append(self.model.backbone)
+
+            for root in roots:
+                curr: Any = root
+                found = True
+                for part in parts:
+                    if not hasattr(curr, part):
+                        found = False
+                        break
+                    curr = getattr(curr, part)
+                if found:
+                    if not isinstance(curr, nn.Module):
+                        raise TypeError(
+                            f"Resolved target '{target_layer}' is not an nn.Module."
+                        )
+                    return curr
+
+            raise AttributeError(
+                f"Model does not contain submodule path '{target_layer}'."
+            )
 
         # Automatic resolution for EchoNet architectures
-        if hasattr(self.model, "get_last_conv_layer") and callable(self.model.get_last_conv_layer):
-            last_conv = self.model.get_last_conv_layer()
-            if isinstance(last_conv, nn.Module):
-                return last_conv
-
         if hasattr(self.model, "layer4") and isinstance(self.model.layer4, nn.Module):
             return self.model.layer4
 
@@ -84,9 +106,14 @@ class GradCAM3D:
             if isinstance(layer4, nn.Module):
                 return layer4
 
+        if hasattr(self.model, "get_last_conv_layer") and callable(self.model.get_last_conv_layer):
+            last_conv = self.model.get_last_conv_layer()
+            if isinstance(last_conv, nn.Module):
+                return last_conv
+
         raise ValueError(
             "Could not automatically resolve target_layer. Please pass an explicit "
-            "nn.Module (e.g. model.backbone.layer4[-1] or model.layer4)."
+            "nn.Module or layer name ('layer4', 'layer3')."
         )
 
     def _register_hooks(self) -> None:
@@ -110,11 +137,13 @@ class GradCAM3D:
 
     def remove_hooks(self) -> None:
         """Remove active forward and backward hooks to prevent memory leaks."""
-        if self._forward_handle is not None:
-            self._forward_handle.remove()
+        fwd = getattr(self, "_forward_handle", None)
+        if fwd is not None:
+            fwd.remove()
             self._forward_handle = None
-        if self._backward_handle is not None:
-            self._backward_handle.remove()
+        bwd = getattr(self, "_backward_handle", None)
+        if bwd is not None:
+            bwd.remove()
             self._backward_handle = None
 
     def __enter__(self) -> "GradCAM3D":
@@ -130,6 +159,7 @@ class GradCAM3D:
         self,
         video: torch.Tensor,
         target_value: Optional[float] = None,
+        cam_mode: Optional[str] = None,
     ) -> torch.Tensor:
         """
         Compute the 3D Grad-CAM heatmap for a single video clip.
@@ -138,17 +168,22 @@ class GradCAM3D:
             video: Input video tensor of shape (1, 3, T, H, W) or (3, T, H, W).
             target_value: Optional scalar override. If None, the model's forward
                           prediction (scalar LVEF) is used as the backward target.
+            cam_mode: Optional polarity override ('relu', 'abs', 'neg_relu').
+                      Defaults to `self.cam_mode`.
 
         Returns:
             Normalized 3D heatmap tensor of shape (T, H, W) with values in [0.0, 1.0].
         """
-        heatmap, _ = self.generate_heatmap_with_prediction(video, target_value=target_value)
+        heatmap, _ = self.generate_heatmap_with_prediction(
+            video, target_value=target_value, cam_mode=cam_mode
+        )
         return heatmap
 
     def generate_heatmap_with_prediction(
         self,
         video: torch.Tensor,
         target_value: Optional[float] = None,
+        cam_mode: Optional[str] = None,
     ) -> Tuple[torch.Tensor, float]:
         """
         Compute the 3D Grad-CAM heatmap along with the predicted scalar LVEF.
@@ -156,12 +191,19 @@ class GradCAM3D:
         Args:
             video: Input video tensor of shape (1, 3, T, H, W) or (3, T, H, W).
             target_value: Optional target scalar for backward differentiation.
+            cam_mode: Optional polarity override ('relu', 'abs', 'neg_relu').
+                      Defaults to `self.cam_mode`.
 
         Returns:
             Tuple of:
               - heatmap: torch.Tensor of shape (T, H, W) normalized to [0.0, 1.0]
               - prediction: float scalar representing the predicted LVEF %
         """
+        active_mode = self.cam_mode if cam_mode is None else cam_mode
+        if active_mode not in self.VALID_CAM_MODES:
+            raise ValueError(
+                f"Unsupported cam_mode '{active_mode}'. Expected one of {self.VALID_CAM_MODES}."
+            )
         if video.dim() == 4:
             # (3, T, H, W) -> (1, 3, T, H, W)
             video = video.unsqueeze(0)
@@ -224,8 +266,13 @@ class GradCAM3D:
         # cam shape: (1, 1, T', H', W')
         cam = torch.sum(weights * activations, dim=1, keepdim=True)
 
-        # 3. Apply ReLU to retain features that positively contribute to prediction
-        cam = F.relu(cam)
+        # 3. Apply activation polarity mode for continuous regression Grad-CAM
+        if active_mode == "relu":
+            cam = F.relu(cam)
+        elif active_mode == "abs":
+            cam = torch.abs(cam)
+        elif active_mode == "neg_relu":
+            cam = F.relu(-cam)
 
         # 4. Spatiotemporal trilinear upsampling back to original input resolution (T, H, W)
         cam = F.interpolate(

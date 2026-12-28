@@ -61,7 +61,21 @@ def run_pipeline_smoketest():
     mask = rasterize_lv_mask(x1, y1, x2, y2, orig_shape=(112, 112), target_shape=(112, 112))
     assert mask.shape == (112, 112), f"Expected (112, 112), got {mask.shape}"
     assert mask.sum() > 0, "Rasterized mask should have non-zero pixels inside LV contour"
-    print(f" -> LV Mask rasterized successfully! Area: {mask.sum()} pixels.")
+
+    # Also verify EchoNet-Dynamic 21-row format (row 0 = longitudinal major axis) has zero slit/hole
+    from scipy.ndimage import binary_fill_holes, label
+    ax_x1, ax_y1, ax_x2, ax_y2 = [56.0], [18.0], [56.0], [84.0]
+    for y in np.linspace(20.0, 82.0, 20):
+        hw = 2.0 + 16.0 * np.sin(np.pi * ((y - 20.0) / 62.0) ** 0.75)
+        ax_x1.append(56.0 - hw)
+        ax_x2.append(56.0 + hw)
+        ax_y1.append(float(y))
+        ax_y2.append(float(y))
+    slit_free_mask = rasterize_lv_mask(ax_x1, ax_y1, ax_x2, ax_y2, orig_shape=(112, 112), target_shape=(112, 112))
+    _, n_comp = label(slit_free_mask)
+    assert n_comp == 1, f"Expected 1 LV connected component, got {n_comp}"
+    assert np.array_equal(slit_free_mask, binary_fill_holes(slit_free_mask).astype(np.uint8)), "Slit/hole detected in LV mask"
+    print(f" -> LV Mask rasterized successfully! Area: {mask.sum()} px (21-row EchoNet mask: {slit_free_mask.sum()} px, 0 holes/slits).")
 
     # 2. Create Mock FileList.csv and VolumeTracings.csv
     print("[2/5] Creating Mock EchoNet-Dynamic CSVs & synthetic AVIs...")

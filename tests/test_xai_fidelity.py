@@ -20,6 +20,7 @@ if _REPO_ROOT not in sys.path:
 
 from src.metrics.explainability import GradCAM3D
 from src.metrics.iou import (
+    build_myocardial_ring_mask,
     compute_attention_energy_fraction,
     compute_comprehensive_fidelity_metrics,
     compute_dice_coefficient,
@@ -27,7 +28,12 @@ from src.metrics.iou import (
     compute_pointing_game_hit,
 )
 from src.models.r2plus1d import EchoNetR2Plus1D
-from scripts.evaluate_xai_fidelity import interpolate_temporal_slice
+from src.data.rasterizer import rasterize_lv_mask
+from scripts.evaluate_xai_fidelity import (
+    _summarize_ef_stratum,
+    _summarize_mask_group,
+    interpolate_temporal_slice,
+)
 
 
 def test_iou_identical_masks():
@@ -244,6 +250,183 @@ def test_lvef_estimator_pipeline(tmp_path=None):
             os.remove(ckpt_path)
         if os.path.exists(video_path):
             os.remove(video_path)
+
+
+def test_lv_polygon_slit_free_rasterization():
+    """EchoNet-Dynamic row 0 major axis must not carve a vertical slit in the LV mask."""
+    from scipy.ndimage import binary_fill_holes, label
+
+    # Row 0: longitudinal major axis from apex (56, 18) to mitral base midpoint (56, 86)
+    x1 = [56.0]
+    y1 = [18.0]
+    x2 = [56.0]
+    y2 = [86.0]
+
+    # Rows 1..20: 20 transverse Simpson's disk chords (including swapped left/right on row 10)
+    ys = np.linspace(20.0, 84.0, 20)
+    for i, y in enumerate(ys):
+        frac = (y - 20.0) / 64.0
+        half_w = 2.0 + 18.0 * np.sin(np.pi * (frac ** 0.7))
+        xl, xr = 56.0 - half_w, 56.0 + half_w
+        if i % 5 == 0:
+            x1.append(xr)
+            x2.append(xl)
+        else:
+            x1.append(xl)
+            x2.append(xr)
+        y1.append(float(y))
+        y2.append(float(y))
+
+    mask = rasterize_lv_mask(x1, y1, x2, y2, orig_shape=(112, 112), target_shape=(112, 112))
+    assert mask.shape == (112, 112)
+    assert mask.dtype == np.uint8
+    assert mask.sum() > 800
+
+    # Single connected component and zero interior holes/slits
+    _, num_components = label(mask)
+    assert num_components == 1, f"Expected 1 connected component, got {num_components}"
+    filled = binary_fill_holes(mask).astype(np.uint8)
+    assert np.array_equal(mask, filled), "LV mask contains interior holes or a vertical slit"
+
+    # Horizontal midline row must be a single contiguous run of 1s (no zero gap down x=56)
+    mid_row = mask[52]
+    fg_cols = np.flatnonzero(mid_row)
+    assert fg_cols.size > 20
+    assert np.all(mid_row[fg_cols[0] : fg_cols[-1] + 1] == 1), "Detected interior slit at midline"
+
+
+def test_gradcam3d_cam_modes_and_layer_resolution():
+    """Verify relu/abs/neg_relu modes and string resolution for layer3 vs layer4."""
+    model = EchoNetR2Plus1D(pretrained=False)
+    dummy_video = torch.randn(1, 3, 32, 112, 112)
+
+    # Layer 4 resolution check
+    with GradCAM3D(model=model, target_layer="layer4", cam_mode="relu") as gc4:
+        assert gc4.target_layer is model.layer4
+        hm_relu, pred_ef = gc4.generate_heatmap_with_prediction(dummy_video, cam_mode="relu")
+        hm_abs = gc4.generate_heatmap(dummy_video, cam_mode="abs")
+        hm_neg = gc4.generate_heatmap(dummy_video, cam_mode="neg_relu")
+        assert gc4.activations.shape[2:] == (4, 7, 7), f"Unexpected layer4 shape: {gc4.activations.shape}"
+        assert hm_relu.shape == (32, 112, 112)
+        assert hm_abs.shape == (32, 112, 112)
+        assert hm_neg.shape == (32, 112, 112)
+        assert isinstance(pred_ef, float)
+        for hm in (hm_relu, hm_abs, hm_neg):
+            assert 0.0 <= float(hm.min()) <= float(hm.max()) <= 1.0
+
+    # Layer 3 resolution check (8x14x14 spatiotemporal feature map)
+    with GradCAM3D(model=model, target_layer="layer3", cam_mode="abs") as gc3:
+        assert gc3.target_layer is model.backbone.layer3
+        hm3 = gc3.generate_heatmap(dummy_video)
+        assert gc3.activations.shape[2:] == (8, 14, 14), f"Unexpected layer3 shape: {gc3.activations.shape}"
+        assert hm3.shape == (32, 112, 112)
+        assert 0.0 <= float(hm3.min()) <= float(hm3.max()) <= 1.0
+
+    # Deterministic check: negative-weighted activation erased by relu, kept by abs & neg_relu
+    class _SignedConvModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer4 = nn.Conv3d(3, 3, kernel_size=1, bias=False)
+            with torch.no_grad():
+                self.layer4.weight.zero_()
+                for c in range(3):
+                    self.layer4.weight[c, c, 0, 0, 0] = 1.0
+            self.sign = nn.Parameter(torch.tensor([-1.0]))
+
+        def forward(self, x):
+            feat = self.layer4(x)
+            return (feat.mean(dim=(1, 2, 3, 4)) * self.sign).view(x.shape[0])
+
+    signed_model = _SignedConvModel()
+    var_input = (
+        torch.linspace(0.5, 2.0, 4 * 8 * 8)
+        .reshape(1, 1, 4, 8, 8)
+        .expand(1, 3, 4, 8, 8)
+        .clone()
+    )
+    with GradCAM3D(model=signed_model, target_layer="layer4", cam_mode="relu") as gcs:
+        hm_r = gcs.generate_heatmap(var_input, cam_mode="relu")
+        hm_a = gcs.generate_heatmap(var_input, cam_mode="abs")
+        hm_n = gcs.generate_heatmap(var_input, cam_mode="neg_relu")
+        assert float(hm_r.max()) == 0.0
+        assert float(hm_a.max()) == 1.0 and float(hm_n.max()) == 1.0
+        assert torch.allclose(hm_a, hm_n, atol=1e-5)
+
+    # Invalid cam_mode must raise ValueError
+    try:
+        GradCAM3D(model=model, target_layer="layer4", cam_mode="invalid")
+        raise AssertionError("Expected ValueError for invalid cam_mode")
+    except ValueError:
+        pass
+
+
+def test_myocardial_wall_mask_and_top_k_metrics():
+    """Verify dilated myocardial wall mask construction and top_k_fraction metrics."""
+    cavity = np.zeros((112, 112), dtype=np.uint8)
+    cavity[40:70, 40:70] = 1
+
+    wall = build_myocardial_ring_mask(cavity, dilation_px=6)
+    assert wall.shape == (112, 112)
+    assert wall.dtype == np.uint8
+    assert np.all(wall[cavity == 1] == 1), "Wall mask must contain full LV cavity"
+    assert wall.sum() > cavity.sum(), "Dilated wall mask must expand beyond cavity"
+    # 6 px straight out from row 40 should be included; 7 px straight out should not
+    assert wall[34, 55] == 1
+    assert wall[33, 55] == 0
+
+    # Empty cavity remains empty
+    empty_wall = build_myocardial_ring_mask(np.zeros((112, 112), dtype=np.uint8), dilation_px=6)
+    assert empty_wall.sum() == 0
+
+    # Heatmap placed in the myocardial ring (outside cavity, inside dilated wall)
+    ring_heatmap = np.zeros((112, 112), dtype=np.float32)
+    ring_heatmap[35:39, 45:65] = 0.8  # 80 pixels in wall ring only
+
+    m_cavity = compute_comprehensive_fidelity_metrics(ring_heatmap, cavity, threshold=0.5)
+    m_wall = compute_comprehensive_fidelity_metrics(ring_heatmap, wall, threshold=0.5)
+    assert m_cavity["iou"] == 0.0 and m_cavity["pointing_game_hit"] == 0.0
+    assert m_wall["iou"] > 0.0 and m_wall["pointing_game_hit"] == 1.0
+    assert np.isclose(m_wall["energy_fraction"], 1.0, atol=1e-6)
+
+    # top_k_fraction picks brightest positive pixels even when values are below 0.5
+    low_hm = np.zeros((10, 10), dtype=np.float32)
+    low_mask = np.zeros((10, 10), dtype=np.uint8)
+    low_mask[2:4, 2:7] = 1  # 10 pixels (10% of 100)
+    low_hm[2:4, 2:7] = 0.3  # Below 0.5 fixed threshold
+    assert compute_heatmap_iou(low_hm, low_mask, threshold=0.5) == 0.0
+    assert np.isclose(compute_heatmap_iou(low_hm, low_mask, top_k_fraction=0.10), 1.0)
+    assert np.isclose(compute_dice_coefficient(low_hm, low_mask, top_k_fraction=0.10), 1.0)
+
+    # All-zero heatmap under top_k_fraction yields 0.0 overlap against non-empty mask
+    assert compute_heatmap_iou(np.zeros((10, 10), dtype=np.float32), low_mask, top_k_fraction=0.2) == 0.0
+
+    # Verify EF-stratified summary and p-value fields
+    records = [
+        {
+            "True_EF": ef,
+            "EF_Abs_Error": err,
+            "ED_IoU": iou, "ES_IoU": iou, "Mean_IoU": iou,
+            "ED_Dice": iou, "ES_Dice": iou, "Mean_Dice": iou,
+            "ED_Pointing_Hit": 1, "ES_Pointing_Hit": 1, "Mean_Pointing_Hit": 1.0,
+            "ED_Energy_Fraction": en, "ES_Energy_Fraction": en, "Mean_Energy_Fraction": en,
+            "ED_Wall_IoU": min(1.0, iou + 0.2), "ES_Wall_IoU": min(1.0, iou + 0.2), "Mean_Wall_IoU": min(1.0, iou + 0.2),
+            "ED_Wall_Dice": min(1.0, iou + 0.2), "ES_Wall_Dice": min(1.0, iou + 0.2), "Mean_Wall_Dice": min(1.0, iou + 0.2),
+            "ED_Wall_Pointing_Hit": 1, "ES_Wall_Pointing_Hit": 1, "Mean_Wall_Pointing_Hit": 1.0,
+            "ED_Wall_Energy_Fraction": min(1.0, en + 0.2), "ES_Wall_Energy_Fraction": min(1.0, en + 0.2), "Mean_Wall_Energy_Fraction": min(1.0, en + 0.2),
+        }
+        for ef, err, iou, en in [(55.0, 2.0, 0.5, 0.6), (45.0, 4.0, 0.3, 0.4), (30.0, 6.0, 0.1, 0.2)]
+    ]
+    summary = _summarize_mask_group(records, prefix="")
+    ov = summary["overall_fidelity"]
+    for key in (
+        "pearson_p_value_iou_vs_ef_error",
+        "spearman_p_value_iou_vs_ef_error",
+        "pearson_p_value_energy_vs_ef_error",
+        "spearman_p_value_energy_vs_ef_error",
+    ):
+        assert key in ov and 0.0 <= ov[key] <= 1.0
+    assert _summarize_ef_stratum([r for r in records if r["True_EF"] >= 50.0])["count"] == 1
+    assert _summarize_ef_stratum([])["count"] == 0
 
 
 if __name__ == "__main__":
