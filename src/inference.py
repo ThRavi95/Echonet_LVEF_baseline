@@ -211,14 +211,17 @@ class LVEFEstimator:
         else:
             anatomical_region = "LV Mid-Cavity"
 
-        classification = self.report_generator.classify_lvef(predicted_ef)
-        flag_reason = (
-            f"Predicted LVEF of {predicted_ef:.1f}% indicates "
-            f"{classification['category']} ({classification['heart_risk_level']}); "
-            f"3D attention peaks in the {anatomical_region} "
-            f"({peak_x_pct:.1f}%, {peak_y_pct:.1f}%), highlighting "
-            f"{highlighted_area_pct:.1f}% of the frame."
-        )
+        if predicted_ef >= 50.0:
+            flag_reason = "Normal, steady pumping strength with healthy chamber contraction."
+        elif predicted_ef >= 41.0:
+            flag_reason = "Slightly reduced pumping squeeze in the highlighted heart wall."
+        elif predicted_ef >= 30.0:
+            flag_reason = "Noticeably weakened pumping motion and reduced wall contraction."
+        else:
+            flag_reason = (
+                "Severely weak pumping motion with poor chamber contraction — "
+                "high heart-failure risk."
+            )
 
         return {
             "peak_x_pct": peak_x_pct,

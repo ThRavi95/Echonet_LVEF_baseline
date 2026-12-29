@@ -89,10 +89,18 @@ def _render_raw_gif(raw_frames: np.ndarray, duration_ms: int = 55) -> str:
 def _render_gradcam_gif(
     raw_frames: np.ndarray,
     heatmap_3d: np.ndarray,
-    alpha: float = 0.5,
+    alpha: float = 0.70,
     duration_ms: int = 55,
     colormap: str = "inferno",
+    threshold: float = 0.35,
 ) -> str:
+    """
+    Overlay 3D Grad-CAM saliency onto grayscale echocardiogram frames using
+    a single perceptually uniform colormap (``inferno``) and thresholded alpha
+    blending so pixels below ``threshold`` stay pure B-mode grayscale
+    (alpha = 0.0) while opacity ramps smoothly from 0.0 to ``alpha`` over
+    high-influence regions (``threshold`` to 1.0).
+    """
     T, H, W, _ = raw_frames.shape
     if hasattr(matplotlib, "colormaps"):
         cmap = matplotlib.colormaps[colormap]
@@ -101,11 +109,17 @@ def _render_gradcam_gif(
         cmap = cm.get_cmap(colormap)
     pil_frames = []
 
+    denom = max(1.0 - threshold, 1e-6)
     for t in range(T):
         gray_frame = raw_frames[t]
-        hm_slice = heatmap_3d[t]
+        hm_slice = np.clip(heatmap_3d[t], 0.0, 1.0)
         colored_hm = cmap(hm_slice)[:, :, :3]
-        blend = (1.0 - alpha) * gray_frame + alpha * colored_hm
+
+        # Thresholded alpha mask: untouched B-mode below threshold, smooth ramp above
+        norm_sal = np.clip((hm_slice - threshold) / denom, 0.0, 1.0)
+        alpha_map = (norm_sal * alpha)[..., np.newaxis]
+
+        blend = (1.0 - alpha_map) * gray_frame + alpha_map * colored_hm
         blend_uint8 = np.clip(blend * 255.0, 0, 255).astype(np.uint8)
         img = Image.fromarray(blend_uint8).resize((240, 240), Image.Resampling.BILINEAR)
         pil_frames.append(img)
@@ -490,7 +504,12 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
                 )
             raw_gif = _render_raw_gif(raw_frames, duration_ms=55)
             xai_gif = _render_gradcam_gif(
-                raw_frames, heatmap_3d, alpha=0.5, duration_ms=55, colormap="inferno"
+                raw_frames,
+                heatmap_3d,
+                alpha=0.70,
+                duration_ms=55,
+                colormap="inferno",
+                threshold=0.35,
             )
 
             report_gen = ClinicalReportGenerator()
