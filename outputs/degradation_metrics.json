@@ -1,0 +1,141 @@
+{
+  "benchmark_timestamp": "2026-12-29 05:15:51",
+  "checkpoint": "/kaggle/input/models/travichandra/best-r2plus1d-lvef/pytorch/default/1/best_r2plus1d_lvef.pt",
+  "split": "TEST",
+  "n_samples": 1277,
+  "num_clips": 4,
+  "num_frames": 32,
+  "stride": 2,
+  "image_size": 112,
+  "seed": 42,
+  "normalization": {
+    "mean": 0.12,
+    "std": 0.18
+  },
+  "pre_normalization_degradation": true,
+  "elapsed_seconds": 1986.27,
+  "regimes": {
+    "clean": {
+      "label": "Clean (Baseline)",
+      "n_samples": 1277,
+      "mae": 4.1808,
+      "rmse": 5.6849,
+      "pearson_r": 0.8892,
+      "r2": 0.7838,
+      "delta_mae": 0.0,
+      "wilcoxon_p_value": 1.0,
+      "mean_abs_err_diff_vs_clean": 0.0
+    },
+    "speckle_mild": {
+      "label": "Speckle Mild (\u03c3=0.05)",
+      "n_samples": 1277,
+      "mae": 4.1762,
+      "rmse": 5.6784,
+      "pearson_r": 0.8887,
+      "r2": 0.7843,
+      "delta_mae": -0.0046,
+      "wilcoxon_p_value": 0.14459919,
+      "mean_abs_err_diff_vs_clean": -0.0046
+    },
+    "speckle_moderate": {
+      "label": "Speckle Moderate (\u03c3=0.10)",
+      "n_samples": 1277,
+      "mae": 4.1734,
+      "rmse": 5.6791,
+      "pearson_r": 0.8872,
+      "r2": 0.7842,
+      "delta_mae": -0.0074,
+      "wilcoxon_p_value": 0.31961464,
+      "mean_abs_err_diff_vs_clean": -0.0074
+    },
+    "speckle_severe": {
+      "label": "Speckle Severe (\u03c3=0.20)",
+      "n_samples": 1277,
+      "mae": 4.2637,
+      "rmse": 5.7671,
+      "pearson_r": 0.8835,
+      "r2": 0.7775,
+      "delta_mae": 0.0829,
+      "wilcoxon_p_value": 0.06155377,
+      "mean_abs_err_diff_vs_clean": 0.0829
+    },
+    "acoustic_shadow": {
+      "label": "Acoustic Shadow (75%)",
+      "n_samples": 1277,
+      "mae": 4.7014,
+      "rmse": 6.303,
+      "pearson_r": 0.8623,
+      "r2": 0.7342,
+      "delta_mae": 0.5206,
+      "wilcoxon_p_value": 0.0,
+      "mean_abs_err_diff_vs_clean": 0.5206
+    },
+    "frame_drop_25": {
+      "label": "Frame Drop (25%)",
+      "n_samples": 1277,
+      "mae": 5.1896,
+      "rmse": 6.7772,
+      "pearson_r": 0.8521,
+      "r2": 0.6927,
+      "delta_mae": 1.0088,
+      "wilcoxon_p_value": 0.0,
+      "mean_abs_err_diff_vs_clean": 1.0088
+    },
+    "frame_drop_50": {
+      "label": "Frame Drop (50%)",
+      "n_samples": 1277,
+      "mae": 6.5554,
+      "rmse": 8.1754,
+      "pearson_r": 0.7915,
+      "r2": 0.5528,
+      "delta_mae": 2.3746,
+      "wilcoxon_p_value": 0.0,
+      "mean_abs_err_diff_vs_clean": 2.3746
+    },
+    "compound_pocus": {
+      "label": "Compound POCUS",
+      "n_samples": 1277,
+      "mae": 5.8322,
+      "rmse": 7.3758,
+      "pearson_r": 0.8338,
+      "r2": 0.636,
+      "delta_mae": 1.6514,
+      "wilcoxon_p_value": 0.0,
+      "mean_abs_err_diff_vs_clean": 1.6514
+    }
+  },
+  "predictions_summary": {
+    "clean": {
+      "mean_pred": 56.2942,
+      "std_pred": 10.244
+    },
+    "speckle_mild": {
+      "mean_pred": 56.1852,
+      "std_pred": 10.2661
+    },
+    "speckle_moderate": {
+      "mean_pred": 55.8876,
+      "std_pred": 10.3083
+    },
+    "speckle_severe": {
+      "mean_pred": 55.0472,
+      "std_pred": 10.2929
+    },
+    "acoustic_shadow": {
+      "mean_pred": 54.8427,
+      "std_pred": 9.5582
+    },
+    "frame_drop_25": {
+      "mean_pred": 53.4124,
+      "std_pred": 9.6157
+    },
+    "frame_drop_50": {
+      "mean_pred": 52.6657,
+      "std_pred": 7.9522
+    },
+    "compound_pocus": {
+      "mean_pred": 52.8445,
+      "std_pred": 8.8558
+    }
+  }
+}

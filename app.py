@@ -19,6 +19,8 @@ import shutil
 import sys
 import tempfile
 import threading
+import uuid
+from collections import OrderedDict
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +39,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from src.clinical.report import ClinicalReportGenerator
+from src.data.degradation import DEGRADATION_REGIMES, UltrasoundDegradation
 from src.data.io import get_random_sample_video, list_test_videos, load_video_clip
 from src.inference import LVEFEstimator
 
@@ -87,19 +90,20 @@ def _render_gradcam_gif(
     heatmap_3d: np.ndarray,
     alpha: float = 0.5,
     duration_ms: int = 55,
+    colormap: str = "inferno",
 ) -> str:
     T, H, W, _ = raw_frames.shape
     if hasattr(matplotlib, "colormaps"):
-        jet_map = matplotlib.colormaps["jet"]
+        cmap = matplotlib.colormaps[colormap]
     else:
         import matplotlib.cm as cm
-        jet_map = cm.get_cmap("jet")
+        cmap = cm.get_cmap(colormap)
     pil_frames = []
 
     for t in range(T):
         gray_frame = raw_frames[t]
         hm_slice = heatmap_3d[t]
-        colored_hm = jet_map(hm_slice)[:, :, :3]
+        colored_hm = cmap(hm_slice)[:, :, :3]
         blend = (1.0 - alpha) * gray_frame + alpha * colored_hm
         blend_uint8 = np.clip(blend * 255.0, 0, 255).astype(np.uint8)
         img = Image.fromarray(blend_uint8).resize((240, 240), Image.Resampling.BILINEAR)
@@ -973,7 +977,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 # ---------------------------------------------------------------------------
 # HTTP Server Handler
 # ---------------------------------------------------------------------------
-_UPLOAD_STORE: dict = {}
+_MAX_UPLOAD_ITEMS = 20
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+_UPLOAD_STORE: OrderedDict = OrderedDict()
 _UPLOAD_LOCK = threading.Lock()
 _ESTIMATOR_LOCK = threading.Lock()
 estimator: LVEFEstimator = None
@@ -1011,6 +1017,8 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             self._handle_list_samples()
         elif parsed.path == "/api/random_sample":
             self._handle_random_sample()
+        elif parsed.path == "/api/benchmarks":
+            self._handle_benchmarks()
         else:
             self.send_response(404)
             self.end_headers()
@@ -1026,6 +1034,26 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def _handle_benchmarks(self) -> None:
+        outputs_dir = os.path.join(REPO_ROOT, "outputs")
+        candidates = {
+            "test_metrics": ["test_metrics.json"],
+            "xai_metrics": ["xai_metrics_layer3_abs_v2.json", "xai_metrics.json"],
+            "degradation_metrics": ["degradation_metrics.json"],
+        }
+        payload = {}
+        for key, filenames in candidates.items():
+            for fname in filenames:
+                fpath = os.path.join(outputs_dir, fname)
+                if os.path.exists(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            payload[key] = json.load(f)
+                        break
+                    except Exception:
+                        continue
+        self._send_json(payload)
 
     def _handle_list_samples(self) -> None:
         test_dir = os.path.join(REPO_ROOT, "data", "test_videos")
@@ -1065,6 +1093,9 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         if content_length <= 0:
             self._send_json({"error": "Empty upload body"}, 400)
             return
+        if content_length > _MAX_UPLOAD_BYTES:
+            self._send_json({"error": "Upload exceeds maximum size of 50 MB"}, 413)
+            return
 
         body = self.rfile.read(content_length)
         header_bytes = (
@@ -1091,17 +1122,37 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         if not fname or raw_bytes is None:
             self._send_json({"error": "No file uploaded"}, 400)
             return
+        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+            self._send_json({"error": "Upload exceeds maximum size of 50 MB"}, 413)
+            return
 
+        upload_id = str(uuid.uuid4())
         with _UPLOAD_LOCK:
-            _UPLOAD_STORE[fname] = raw_bytes
+            _UPLOAD_STORE[upload_id] = {"filename": fname, "data": raw_bytes}
+            _UPLOAD_STORE.move_to_end(upload_id)
+            while len(_UPLOAD_STORE) > _MAX_UPLOAD_ITEMS:
+                _UPLOAD_STORE.popitem(last=False)
 
         # Only return status - no upfront video sample shown for upload mode
-        self._send_json({"status": "ok", "filename": fname})
+        self._send_json({"status": "ok", "upload_id": upload_id, "filename": fname})
 
-    def _resolve_video_path(self, fname: str) -> tuple:
+    def _resolve_video_path(self, fname: str, upload_id: str = "") -> tuple:
+        # Check UUID-keyed upload store first
+        if upload_id:
+            with _UPLOAD_LOCK:
+                entry = _UPLOAD_STORE.get(upload_id)
+                if entry is not None:
+                    _UPLOAD_STORE.move_to_end(upload_id)
+                    safe_name = os.path.basename(entry["filename"]) or "upload.avi"
+                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
+                    tmp_path = os.path.join(tmp_dir, safe_name)
+                    with open(tmp_path, "wb") as f:
+                        f.write(entry["data"])
+                    return tmp_path, tmp_dir
+
         safe_name = os.path.basename(fname)
         if not safe_name:
-            raise FileNotFoundError("Video filename is required.")
+            raise FileNotFoundError("Video filename or upload_id is required.")
 
         # Check in test_videos directory
         test_dir = os.path.join(REPO_ROOT, "data", "test_videos")
@@ -1114,15 +1165,17 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         if os.path.exists(candidate_npy):
             return candidate_npy, None
 
-        # Check in upload store (write isolated temp file under lock)
+        # Fallback: match most recent entry by filename inside bounded upload store
         with _UPLOAD_LOCK:
-            raw_bytes = _UPLOAD_STORE.get(safe_name)
-            if raw_bytes is not None:
-                tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
-                tmp_path = os.path.join(tmp_dir, safe_name)
-                with open(tmp_path, "wb") as f:
-                    f.write(raw_bytes)
-                return tmp_path, tmp_dir
+            for uid in reversed(list(_UPLOAD_STORE.keys())):
+                entry = _UPLOAD_STORE[uid]
+                if os.path.basename(entry["filename"]) == safe_name:
+                    _UPLOAD_STORE.move_to_end(uid)
+                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
+                    tmp_path = os.path.join(tmp_dir, safe_name)
+                    with open(tmp_path, "wb") as f:
+                        f.write(entry["data"])
+                    return tmp_path, tmp_dir
 
         raise FileNotFoundError(f"Video file '{safe_name}' not found.")
 
@@ -1134,15 +1187,30 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             return
 
         fname = body.get("filename", "")
-        if not fname:
-            self._send_json({"error": "Missing filename"}, 400)
+        upload_id = body.get("upload_id", "")
+        degradation_regime = body.get("degradation_regime", "clean") or "clean"
+
+        if not fname and not upload_id:
+            self._send_json({"error": "Missing filename or upload_id"}, 400)
+            return
+        if degradation_regime not in DEGRADATION_REGIMES:
+            self._send_json(
+                {
+                    "error": f"Unknown degradation_regime '{degradation_regime}'. "
+                             f"Available: {list(DEGRADATION_REGIMES.keys())}"
+                },
+                400,
+            )
             return
 
         tmp_dir = None
         try:
-            target_path, tmp_dir = self._resolve_video_path(fname)
+            target_path, tmp_dir = self._resolve_video_path(fname, upload_id=upload_id)
             with _ESTIMATOR_LOCK:
-                result = estimator.predict(target_path)
+                result = estimator.predict(
+                    target_path,
+                    degradation_regime=degradation_regime,
+                )
 
             cfg = getattr(estimator, "cfg", None)
             num_frames = cfg.num_frames if cfg is not None else 32
@@ -1161,16 +1229,24 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
                 std=std,
             )
             clip_unnorm = np.clip(clip * std + mean, 0.0, 1.0)
+            if degradation_regime != "clean":
+                degrader = UltrasoundDegradation.for_video(
+                    base_seed=42,
+                    video_id=os.path.basename(target_path),
+                    regime=degradation_regime,
+                )
+                clip_unnorm = degrader.apply_regime(clip_unnorm, regime=degradation_regime)
             result["raw_gif"] = _render_raw_gif(clip_unnorm, duration_ms=55)
             self._send_json(result)
         except FileNotFoundError as exc:
             self._send_json({"error": str(exc)}, 404)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
         finally:
             if tmp_dir:
-                with _UPLOAD_LOCK:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def _handle_explain(self) -> None:
         try:
@@ -1180,22 +1256,44 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             return
 
         fname = body.get("filename", "")
-        if not fname:
-            self._send_json({"error": "Missing filename"}, 400)
+        upload_id = body.get("upload_id", "")
+        degradation_regime = body.get("degradation_regime", "clean") or "clean"
+
+        if not fname and not upload_id:
+            self._send_json({"error": "Missing filename or upload_id"}, 400)
+            return
+        if degradation_regime not in DEGRADATION_REGIMES:
+            self._send_json(
+                {
+                    "error": f"Unknown degradation_regime '{degradation_regime}'. "
+                             f"Available: {list(DEGRADATION_REGIMES.keys())}"
+                },
+                400,
+            )
             return
 
         tmp_dir = None
         try:
-            target_path, tmp_dir = self._resolve_video_path(fname)
+            target_path, tmp_dir = self._resolve_video_path(fname, upload_id=upload_id)
             with _ESTIMATOR_LOCK:
-                raw_frames, heatmap_3d, clip_ef = estimator.explain(target_path, start_frame=0)
+                raw_frames, heatmap_3d, clip_ef, spatial_focus = estimator.explain(
+                    target_path,
+                    start_frame=0,
+                    degradation_regime=degradation_regime,
+                    return_spatial_focus=True,
+                )
             raw_gif = _render_raw_gif(raw_frames, duration_ms=55)
-            xai_gif = _render_gradcam_gif(raw_frames, heatmap_3d, alpha=0.5, duration_ms=55)
+            xai_gif = _render_gradcam_gif(
+                raw_frames, heatmap_3d, alpha=0.5, duration_ms=55, colormap="inferno"
+            )
 
             report_gen = ClinicalReportGenerator()
             report_dict = report_gen.generate_report(
-                patient_id=os.path.basename(fname),
+                patient_id=os.path.basename(target_path),
                 predicted_ef=clip_ef,
+                degradation_applied=(
+                    degradation_regime if degradation_regime != "clean" else None
+                ),
             )
 
             classification = report_dict["classification"]
@@ -1207,18 +1305,21 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
                 "ase_classification": classification["category"],
                 "summary": report_dict["narrative"],
                 "report": report_dict,
+                "degradation_regime": degradation_regime,
+                "spatial_focus": spatial_focus,
                 "raw_gif": raw_gif,
                 "xai_gif": xai_gif,
             }
             self._send_json(response_data)
         except FileNotFoundError as exc:
             self._send_json({"error": str(exc)}, 404)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
         finally:
             if tmp_dir:
-                with _UPLOAD_LOCK:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def log_message(self, fmt, *args):
         pass

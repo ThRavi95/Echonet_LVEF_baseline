@@ -95,7 +95,7 @@ class ClinicalReportGenerator:
                 "fidelity_level": "Unassessed",
                 "confidence_score": "N/A",
                 "badge_color": "#64748b",
-                "interpretation": "Ground truth endocardial tracings were not supplied for this video. Explanation fidelity unverified.",
+                "interpretation": "Ground truth endocardial tracings were not supplied for this video.",
                 "spurious_attention_warning": False,
             }
 
