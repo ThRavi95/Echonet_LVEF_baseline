@@ -32,3 +32,6 @@ scratch/
 # Project reference documents
 *.docx
 *.pptx
+
+# Raw Stitch design export
+Stitch/

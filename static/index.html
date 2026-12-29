@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CardioAI — A4C LVEF Workstation</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">
+    globalThis.tailwind = globalThis.tailwind || {};
+    globalThis.tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            'background': '#F6F9FC',
+            'on-background': '#172033',
+            'surface': '#F6F9FC',
+            'on-surface': '#172033',
+            'surface-container-lowest': '#000000',
+            'surface-container-low': '#FBFDFF',
+            'surface-container': '#FFFFFF',
+            'surface-container-high': '#F4F8FC',
+            'surface-container-highest': '#E8EFF7',
+            'on-surface-variant': '#5F6B7A',
+            'outline': '#8A96A6',
+            'outline-variant': '#DDE5EE',
+            'primary': '#172033',
+            'on-primary': '#FFFFFF',
+            'primary-container': '#EDF3FA',
+            'on-primary-container': '#172033',
+            'secondary': '#5F6B7A',
+            'on-secondary': '#FFFFFF',
+            'secondary-container': '#F4F8FC',
+            'on-secondary-container': '#172033',
+            'risk-normal': '#159B75',
+            'on-risk-normal': '#222222',
+            'risk-normal-container': '#ECFDF5',
+            'on-risk-normal-container': '#0E6B50',
+            'risk-moderate': '#D99A32',
+            'on-risk-moderate': '#172033',
+            'risk-moderate-container': '#FFFBEB',
+            'on-risk-moderate-container': '#8C5A0B',
+            'risk-high': '#D95B5B',
+            'on-risk-high': '#1C1C1C',
+            'risk-high-container': '#FEF2F2',
+            'on-risk-high-container': '#9B2C2C',
+            'scrim': '#172033',
+          },
+          borderRadius: {
+            'sm': '10px',
+            'DEFAULT': '14px',
+            'md': '20px',
+            'lg': '24px',
+            'full': '9999px',
+          },
+          spacing: {
+            'gutter-xs': '4px',
+            'gutter-sm': '8px',
+            'gutter-md': '12px',
+            'gutter-lg': '16px',
+            'gutter-xl': '24px',
+            'section': '32px',
+            'page-margin': '32px',
+          },
+          fontFamily: {
+            'display': ['"Inter"', 'system-ui', 'sans-serif'],
+            'headline': ['"Inter"', 'system-ui', 'sans-serif'],
+            'title': ['"Inter"', 'system-ui', 'sans-serif'],
+            'body': ['"Inter"', 'system-ui', 'sans-serif'],
+            'label': ['"Inter"', 'system-ui', 'sans-serif'],
+            'mono': ['"IBM Plex Mono"', 'ui-monospace', 'monospace'],
+          },
+          fontSize: {
+            'display-lg': ['44px', { lineHeight: '48px', letterSpacing: '-0.025em', fontWeight: '600' }],
+            'display-lg-mobile': ['32px', { lineHeight: '36px', letterSpacing: '-0.02em', fontWeight: '600' }],
+            'headline-md': ['22px', { lineHeight: '28px', letterSpacing: '-0.02em', fontWeight: '600' }],
+            'title-md': ['16px', { lineHeight: '22px', letterSpacing: '-0.01em', fontWeight: '600' }],
+            'body-md': ['14px', { lineHeight: '21px', letterSpacing: '0em', fontWeight: '400' }],
+            'body-sm': ['13px', { lineHeight: '19px', letterSpacing: '0em', fontWeight: '400' }],
+            'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+            'label-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.01em', fontWeight: '500' }],
+            'mono-metric': ['44px', { lineHeight: '48px', letterSpacing: '-0.02em', fontWeight: '600' }],
+            'mono-metric-mobile': ['34px', { lineHeight: '38px', letterSpacing: '-0.02em', fontWeight: '600' }],
+            'mono-sm': ['12px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '500' }],
+          },
+          transitionDuration: {
+            'state-change': '180ms',
+            'surface-enter': '220ms',
+            'surface-exit': '150ms',
+          },
+          transitionTimingFunction: {
+            'state-change': 'ease-out',
+            'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+            'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+          },
+        },
+      },
+    };
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+  <style>
+    [hidden] { display: none !important; }
+    .card-surface {
+      background: linear-gradient(155deg, #FFFFFF 0%, #F7FBFF 100%);
+      box-shadow:
+        0 16px 40px -12px rgba(23, 32, 51, 0.07),
+        0 2px 10px -2px rgba(23, 32, 51, 0.03),
+        0 0 32px rgba(182, 210, 240, 0.34),
+        inset 0 1px 0 rgba(255, 255, 255, 1);
+    }
+    .page-atmosphere {
+      background: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(226, 238, 252, 0.58) 0%, #F6F9FC 66%);
+    }
+    .category-scale-track {
+      background: linear-gradient(90deg, #D95B5B 0%, #D95B5B 30%, #D99A32 30%, #D99A32 50%, #159B75 50%, #159B75 100%);
+    }
+    /* Inferno perceptually uniform colorbar matching app.py Grad-CAM overlay */
+    .inferno-legend-bar {
+      background: linear-gradient(90deg, #000004 0%, #420A68 25%, #932667 48%, #DD513A 70%, #FCA50A 88%, #FCFFA4 100%);
+    }
+    .glass-callout {
+      background: rgba(255, 255, 255, 0.86);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.9);
+      box-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.45);
+    }
+    @keyframes surfaceEnter {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .view-enter {
+      animation: surfaceEnter 220ms cubic-bezier(0.2, 0, 0, 1) forwards;
+    }
+    @keyframes indeterminateSlide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(300%); }
+    }
+    .indeterminate-bar {
+      animation: indeterminateSlide 1.35s ease-in-out infinite;
+    }
+    @keyframes pulseRing {
+      0% { transform: scale(0.85); opacity: 0.9; }
+      70% { transform: scale(1.9); opacity: 0; }
+      100% { transform: scale(1.9); opacity: 0; }
+    }
+    .svg-pulse-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: pulseRing 2s ease-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .view-enter, .indeterminate-bar, .svg-pulse-ring { animation: none !important; }
+    }
+    .dropzone-active {
+      border-color: #172033 !important;
+      background-color: rgba(237, 243, 250, 0.9) !important;
+    }
+  </style>
+</head>
+<body class="page-atmosphere text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container">
+
+  <div class="min-h-screen w-full flex flex-col">
+
+    <!-- Minimal Top Application Shell -->
+    <header class="w-full border-b border-outline-variant bg-surface-container/95 backdrop-blur-md shadow-[0_1px_12px_rgba(23,32,51,0.03)] px-4 sm:px-page-margin py-gutter-lg sticky top-0 z-30">
+      <div class="max-w-[1320px] mx-auto flex flex-wrap items-center justify-between gap-gutter-md">
+        <div class="flex items-center gap-gutter-md">
+          <button id="header-back-btn" type="button" hidden class="w-9 h-9 rounded-full bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary hover:border-primary transition-colors" aria-label="Go back">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 12H5"></path>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+          </button>
+          <button id="header-home-btn" type="button" class="flex items-center gap-gutter-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-full">
+            <span class="w-9 h-9 rounded-full bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+              </svg>
+            </span>
+            <span class="flex flex-wrap items-baseline gap-gutter-sm">
+              <span class="font-title text-title-md text-on-surface">CardioAI</span>
+              <span class="font-body text-body-sm text-on-surface-variant hidden sm:inline">A4C LVEF Workstation</span>
+            </span>
+          </button>
+        </div>
+
+        <nav class="flex flex-wrap items-center gap-gutter-sm" aria-label="Workstation navigation">
+          <button id="nav-intake-btn" type="button" class="px-gutter-md py-gutter-xs rounded-full text-label-sm font-label text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors">
+            Study Intake
+          </button>
+          <button id="nav-benchmarks-btn" type="button" class="px-gutter-md py-gutter-xs rounded-full text-label-sm font-label text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors">
+            Benchmarks
+          </button>
+          <span role="status" class="inline-flex items-center gap-1.5 px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant text-on-surface-variant">
+            <span class="w-1.5 h-1.5 rounded-full bg-risk-normal" aria-hidden="true"></span>
+            <span class="font-mono text-mono-sm">R(2+1)D-18</span>
+          </span>
+        </nav>
+      </div>
+    </header>
+
+    <!-- VIEW 1: OPENING PAGE -->
+    <main id="view-opening" class="view-enter flex-1 w-full max-w-[820px] mx-auto px-4 sm:px-page-margin py-section flex flex-col items-center justify-center gap-gutter-xl">
+      <section aria-label="CardioAI overview" class="card-surface w-full rounded-lg border border-outline-variant p-8 sm:p-section flex flex-col items-center text-center gap-gutter-xl">
+        <div class="w-12 h-12 rounded-full bg-surface-container-high border border-outline-variant flex items-center justify-center text-primary shadow-[0_0_20px_rgba(182,210,240,0.45)]">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+          </svg>
+        </div>
+
+        <div class="flex flex-col items-center gap-gutter-md max-w-xl">
+          <h1 class="font-display text-display-lg-mobile sm:text-display-lg text-on-surface text-balance">
+            Understand Cardiac Function Through AI.
+          </h1>
+          <p class="font-body text-body-md text-on-surface-variant text-pretty">
+            An AI-assisted Apical 4-Chamber echocardiography workstation for continuous LVEF estimation, POCUS stress testing, and layer3+abs 3D Grad-CAM spatiotemporal attention.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-center gap-gutter-md">
+          <button id="btn-launch" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md rounded-full bg-primary text-on-primary font-label text-label-lg transition-all duration-200 hover:-translate-y-px hover:shadow-[0_10px_24px_-6px_rgba(23,32,51,0.34)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            <span>Launch Workstation</span>
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+              <polyline points="12 5 19 12 12 19"></polyline>
+            </svg>
+          </button>
+          <button id="btn-opening-benchmarks" type="button" class="inline-flex items-center justify-center px-gutter-xl py-gutter-md rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg hover:border-primary transition-colors">
+            View Benchmarks
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <!-- VIEW 2: STUDY INTAKE -->
+    <main id="view-intake" hidden class="view-enter flex-1 w-full max-w-[820px] mx-auto px-4 sm:px-page-margin py-section flex flex-col justify-center gap-gutter-xl">
+      <div class="flex flex-wrap items-end justify-between gap-gutter-md">
+        <div class="flex flex-col gap-gutter-xs">
+          <h1 class="font-headline text-headline-md text-on-surface">Analyze an A4C study</h1>
+          <p class="font-body text-body-sm text-on-surface-variant">Upload a local cineloop or select a verified test study from the workstation pool.</p>
+        </div>
+      </div>
+
+      <section aria-label="Upload echocardiogram" class="card-surface rounded-lg border border-outline-variant p-gutter-xl flex flex-col gap-gutter-lg">
+        <!-- Dropzone -->
+        <div id="intake-dropzone" class="rounded-md border border-dashed border-outline bg-surface-container-high/70 px-gutter-xl py-section flex flex-col items-center justify-center text-center gap-gutter-lg transition-colors duration-state-change ease-state-change hover:border-primary cursor-pointer">
+          <div class="w-12 h-12 rounded-full bg-surface-container border border-outline-variant text-primary flex items-center justify-center">
+            <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" y1="3" x2="12" y2="15"></line>
+            </svg>
+          </div>
+
+          <div class="flex flex-col items-center gap-gutter-xs">
+            <h2 class="font-title text-title-md text-on-surface">Drop an echocardiogram here</h2>
+            <p class="font-mono text-mono-sm text-on-surface-variant">.AVI · .MP4 · .MOV · .NPY (max 50 MB)</p>
+          </div>
+
+          <input id="video-upload-input" type="file" accept=".avi,.mp4,.mov,.npy" class="sr-only">
+          <button id="btn-browse-study" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-sm rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            Browse study
+          </button>
+        </div>
+
+        <!-- Sample Picker & POCUS Degradation Control -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+          <div class="flex flex-col gap-gutter-xs">
+            <label for="sample-picker" class="font-label text-label-sm text-on-surface-variant">Local sample pool</label>
+            <select id="sample-picker" class="w-full rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary">
+              <option value="">Loading samples...</option>
+            </select>
+          </div>
+
+          <div class="flex flex-col gap-gutter-xs">
+            <label for="intake-regime-select" class="font-label text-label-sm text-on-surface-variant">POCUS degradation regime</label>
+            <select id="intake-regime-select" class="w-full rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm font-body text-body-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary">
+              <option value="clean">Clean (Baseline)</option>
+              <option value="speckle_mild">Speckle Mild (σ=0.05)</option>
+              <option value="speckle_moderate">Speckle Moderate (σ=0.10)</option>
+              <option value="speckle_severe">Speckle Severe (σ=0.20)</option>
+              <option value="acoustic_shadow">Acoustic Shadow (75%)</option>
+              <option value="frame_drop_25">Frame Drop (25%)</option>
+              <option value="frame_drop_50">Frame Drop (50%)</option>
+              <option value="compound_pocus">Compound POCUS</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Selected Study Row -->
+        <div id="selected-file-row" hidden class="rounded-sm bg-surface-container-high border border-outline-variant px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md">
+          <div class="flex items-center gap-gutter-sm min-w-0">
+            <svg class="w-4 h-4 text-primary shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+            </svg>
+            <span id="selected-file-name" class="font-mono text-mono-sm text-on-surface truncate">--</span>
+            <span id="selected-source-badge" class="font-label text-label-sm px-gutter-sm py-0.5 rounded-full bg-surface-container border border-outline-variant text-on-surface-variant shrink-0">Ready</span>
+          </div>
+          <button id="btn-clear-file" type="button" class="font-label text-label-sm text-on-surface-variant hover:text-on-surface shrink-0">Remove</button>
+        </div>
+
+        <!-- Indeterminate Progress -->
+        <div id="intake-loading" hidden class="rounded-sm bg-surface-container-high border border-outline-variant px-gutter-lg py-gutter-md flex flex-col gap-gutter-sm" role="status" aria-live="polite">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <span id="intake-loading-text" class="font-body text-body-sm text-on-surface">Processing...</span>
+            <span id="intake-loading-tag" class="font-label text-label-sm text-on-surface-variant">R(2+1)D-18</span>
+          </div>
+          <div class="w-full h-1.5 rounded-full bg-surface-container-highest overflow-hidden">
+            <div class="indeterminate-bar w-1/3 h-full rounded-full bg-primary"></div>
+          </div>
+        </div>
+
+        <!-- Recoverable Error Banner -->
+        <div id="intake-error" hidden class="rounded-sm bg-risk-high-container border border-risk-high/30 px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md" role="alert">
+          <span id="intake-error-text" class="font-body text-body-sm text-on-risk-high-container"></span>
+          <button id="btn-dismiss-intake-error" type="button" class="font-label text-label-sm text-on-risk-high-container underline shrink-0">Dismiss</button>
+        </div>
+
+        <!-- Action Row -->
+        <div class="flex flex-wrap items-center justify-between gap-gutter-md pt-gutter-sm border-t border-outline-variant">
+          <button id="btn-random-sample" type="button" class="inline-flex items-center gap-gutter-xs font-label text-label-lg text-on-surface-variant hover:text-on-surface transition-colors">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="16 3 21 3 21 8"></polyline>
+              <line x1="4" y1="20" x2="21" y2="3"></line>
+              <polyline points="21 16 21 21 16 21"></polyline>
+              <line x1="15" y1="15" x2="21" y2="21"></line>
+              <line x1="4" y1="4" x2="9" y2="9"></line>
+            </svg>
+            <span>Load random sample</span>
+          </button>
+
+          <button id="btn-analyze" type="button" disabled class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md rounded-full bg-primary text-on-primary font-label text-label-lg transition-all hover:-translate-y-px disabled:opacity-40 disabled:cursor-not-allowed disabled:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            Analyze Study
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <!-- VIEW 3: ANALYSIS WORKSTATION -->
+    <main id="view-analysis" hidden class="view-enter flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-page-margin py-section flex flex-col gap-gutter-xl">
+
+      <!-- Recoverable Inline Error (for regime re-run / explain failures) -->
+      <div id="analysis-error" hidden class="rounded-sm bg-risk-high-container border border-risk-high/30 px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md" role="alert">
+        <span id="analysis-error-text" class="font-body text-body-sm text-on-risk-high-container"></span>
+        <button id="btn-dismiss-analysis-error" type="button" class="font-label text-label-sm text-on-risk-high-container underline shrink-0">Dismiss</button>
+      </div>
+
+      <!-- Two-Column Result Grid (7:5) -->
+      <div class="grid grid-cols-1 lg:grid-cols-[7fr_5fr] gap-gutter-xl items-stretch">
+
+        <!-- Left Card: A4C Cineloop Viewer -->
+        <section aria-label="A4C cineloop" class="card-surface rounded-lg border border-outline-variant p-gutter-xl flex flex-col justify-between gap-gutter-md">
+          <header class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h1 class="font-title text-title-md text-on-surface">A4C cineloop</h1>
+            <div class="flex flex-wrap items-center gap-gutter-sm">
+              <span id="analysis-regime-chip" class="px-gutter-sm py-0.5 rounded-full bg-surface-container-high border border-outline-variant font-mono text-mono-sm text-on-surface-variant">clean</span>
+              <span id="analysis-filename" class="font-mono text-mono-sm text-on-surface-variant truncate max-w-[260px]">--</span>
+            </div>
+          </header>
+
+          <div class="w-full aspect-square max-h-[460px] mx-auto rounded bg-surface-container-lowest border border-outline-variant overflow-hidden flex items-center justify-center relative">
+            <img id="analysis-raw-img" alt="Analyzed Apical 4-Chamber echocardiogram cineloop" class="w-full h-full object-contain">
+            <div id="analysis-cineloop-loading" hidden class="absolute inset-0 bg-scrim/60 backdrop-blur-sm flex items-center justify-center text-white font-body text-body-sm">
+              Re-evaluating study...
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Card: Estimated LVEF + Risk Pill + Gauge + Stress Selector -->
+        <section aria-label="Estimated LVEF" class="card-surface rounded-lg border border-outline-variant p-gutter-xl flex flex-col justify-between gap-gutter-lg">
+          <div class="flex flex-col gap-gutter-md">
+            <div class="flex flex-wrap items-start justify-between gap-gutter-md">
+              <h2 class="font-title text-title-md text-on-surface">Estimated LVEF</h2>
+              <span id="out-risk-badge" role="status" class="inline-flex items-center gap-1.5 px-gutter-md py-gutter-xs rounded-full border bg-surface-container-high border-outline-variant text-on-surface-variant">
+                <span id="out-risk-dot" class="w-1.5 h-1.5 rounded-full bg-outline" aria-hidden="true"></span>
+                <span id="out-risk-text" class="font-label text-label-sm">--</span>
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-baseline gap-gutter-md">
+              <span id="out-ef-value" class="font-mono text-mono-metric text-on-surface tabular-nums">--%</span>
+              <span id="out-ase-label" class="font-title text-title-md text-on-surface-variant">--</span>
+            </div>
+
+            <p id="out-phenotype-sub" class="font-body text-body-sm text-on-surface-variant text-pretty">
+              Rule-engine classification derived from multi-clip LVEF estimation; not a standalone clinical diagnosis.
+            </p>
+          </div>
+
+          <!-- Animated Horizontal LVEF Category Scale -->
+          <div class="flex flex-col gap-gutter-sm py-gutter-sm">
+            <div class="relative w-full h-3 flex items-center">
+              <div class="category-scale-track w-full h-1.5 rounded-full"></div>
+              <div id="out-gauge-pin" class="absolute -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-surface-container border-2 border-primary shadow-[0_2px_8px_rgba(23,32,51,0.28)] transition-all duration-500 ease-out" style="left: 50%;" aria-hidden="true"></div>
+            </div>
+            <div class="grid grid-cols-4 gap-gutter-xs">
+              <div class="flex flex-col">
+                <span class="font-mono text-mono-sm text-on-risk-high-container">&lt;30%</span>
+                <span class="font-label text-label-sm text-on-surface-variant">Severe</span>
+              </div>
+              <div class="flex flex-col">
+                <span class="font-mono text-mono-sm text-on-risk-moderate-container">30–40%</span>
+                <span class="font-label text-label-sm text-on-surface-variant">Moderate</span>
+              </div>
+              <div class="flex flex-col">
+                <span class="font-mono text-mono-sm text-on-risk-moderate-container">41–49%</span>
+                <span class="font-label text-label-sm text-on-surface-variant">Mild</span>
+              </div>
+              <div class="flex flex-col text-right">
+                <span class="font-mono text-mono-sm text-on-risk-normal-container">≥50%</span>
+                <span class="font-label text-label-sm text-on-surface-variant">Normal</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live POCUS Degradation Regime Switcher -->
+          <div class="flex flex-col gap-gutter-xs pt-gutter-sm border-t border-outline-variant">
+            <label for="analysis-regime-select" class="font-label text-label-sm text-on-surface-variant">POCUS stress test regime (live re-inference)</label>
+            <div class="flex items-center gap-gutter-sm">
+              <select id="analysis-regime-select" class="flex-1 rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm font-body text-body-sm text-on-surface focus:border-primary focus:ring-1 focus:ring-primary">
+                <option value="clean">Clean (Baseline)</option>
+                <option value="speckle_mild">Speckle Mild (σ=0.05)</option>
+                <option value="speckle_moderate">Speckle Moderate (σ=0.10)</option>
+                <option value="speckle_severe">Speckle Severe (σ=0.20)</option>
+                <option value="acoustic_shadow">Acoustic Shadow (75%)</option>
+                <option value="frame_drop_25">Frame Drop (25%)</option>
+                <option value="frame_drop_50">Frame Drop (50%)</option>
+                <option value="compound_pocus">Compound POCUS</option>
+              </select>
+              <button id="btn-rerun-regime" type="button" class="px-gutter-lg py-gutter-sm rounded-sm bg-surface-container border border-outline-variant font-label text-label-sm text-on-surface hover:border-primary transition-colors shrink-0">
+                Apply
+              </button>
+            </div>
+          </div>
+
+          <!-- Collapsible Model Details + Explain CTA -->
+          <div class="flex flex-col gap-gutter-md pt-gutter-md border-t border-outline-variant">
+            <details class="rounded-sm bg-surface-container-high border border-outline-variant px-gutter-md py-gutter-sm">
+              <summary class="cursor-pointer font-label text-label-sm text-on-surface-variant select-none">Model details</summary>
+              <div class="pt-gutter-sm flex flex-col gap-gutter-xs">
+                <span id="out-model-details-mono" class="font-mono text-mono-sm text-on-surface tabular-nums">--</span>
+                <span class="font-body text-body-sm text-on-surface-variant">4 evenly spaced 32-frame clips (stride 2, 112 × 112), pre-normalization degradation strictly in [0, 1] before (x − 0.12) / 0.18.</span>
+              </div>
+            </details>
+
+            <button id="btn-inspect-xai" type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-md rounded-full bg-primary text-on-primary font-label text-label-lg transition-all hover:-translate-y-px disabled:opacity-50 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <span>Inspect model attention (3D Grad-CAM)</span>
+            </button>
+          </div>
+        </section>
+
+      </div>
+
+      <!-- Bottom Row: Why This Was Flagged / Clinical Summary + Report Export -->
+      <div class="grid grid-cols-1 lg:grid-cols-[7fr_5fr] gap-gutter-xl items-start">
+
+        <section aria-label="Clinical summary and reasoning" class="card-surface rounded-md border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h2 class="font-title text-title-md text-on-surface">Clinical summary</h2>
+            <span id="out-fidelity-pill" class="inline-flex items-center gap-1.5 px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant text-on-surface-variant">
+              <span class="w-1.5 h-1.5 rounded-full bg-outline" aria-hidden="true"></span>
+              <span id="out-fidelity-text" class="font-label text-label-sm">Fidelity: Unassessed</span>
+            </span>
+          </div>
+
+          <p id="out-clinical-narrative" class="font-body text-body-md text-on-surface-variant text-pretty">--</p>
+
+          <!-- Dedicated "Why This Was Flagged" Reasoning Block -->
+          <div id="out-flagged-box" class="rounded-sm bg-surface-container-high border border-outline-variant p-gutter-lg flex flex-col gap-gutter-xs">
+            <span class="font-label text-label-sm uppercase tracking-wider text-on-surface">Why This Was Flagged</span>
+            <p id="out-flagged-reason" class="font-body text-body-sm text-on-surface-variant text-pretty">--</p>
+            <p id="out-recommendation" class="font-body text-body-sm text-on-surface pt-gutter-xs border-t border-outline-variant/60 mt-gutter-xs"></p>
+          </div>
+
+          <!-- Dynamic Clinical Alerts -->
+          <div id="out-alerts-container" hidden class="flex flex-col gap-gutter-sm"></div>
+        </section>
+
+        <!-- Report & Export -->
+        <section aria-label="Report actions" class="card-surface rounded-md border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
+          <h2 class="font-title text-title-md text-on-surface">Report &amp; export</h2>
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <button id="btn-copy-report" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg hover:border-primary transition-colors">
+              <span>Copy report</span>
+            </button>
+            <button id="btn-download-txt" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg hover:border-primary transition-colors">
+              <span>Download TXT</span>
+            </button>
+            <button id="btn-download-json" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg hover:border-primary transition-colors">
+              <span>Download JSON</span>
+            </button>
+          </div>
+          <div class="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm">
+            <button id="btn-new-study" type="button" class="inline-flex items-center font-label text-label-lg text-primary hover:underline">
+              Analyze another study →
+            </button>
+            <button id="btn-analysis-benchmarks" type="button" class="font-label text-label-sm text-on-surface-variant hover:text-on-surface">
+              View benchmarks ↓
+            </button>
+          </div>
+        </section>
+
+      </div>
+
+    </main>
+
+    <!-- VIEW 4: 3D GRAD-CAM SPATIOTEMPORAL ATTENTION -->
+    <main id="view-explain" hidden class="view-enter flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-page-margin py-section flex flex-col gap-gutter-xl">
+      <section aria-label="3D spatiotemporal attention" class="card-surface rounded-lg border border-outline-variant p-gutter-xl flex flex-col gap-gutter-lg">
+        <header class="flex flex-wrap items-center justify-between gap-gutter-md border-b border-outline-variant pb-gutter-md">
+          <div class="flex flex-col gap-gutter-xs">
+            <h1 class="font-headline text-headline-md text-on-surface">3D spatiotemporal attention</h1>
+            <p class="font-body text-body-sm text-on-surface-variant">
+              First 32-frame clip · <span class="font-mono text-mono-sm">layer3 + abs</span> Grad-CAM · synchronized inferno overlay (not an LV segmentation mask).
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <span class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-primary-container border border-outline-variant text-on-primary-container">
+              <span class="font-label text-label-sm text-on-surface-variant">4-clip LVEF:</span>
+              <span id="xai-multiclip-ef" class="font-mono text-mono-sm tabular-nums">--%</span>
+            </span>
+            <span class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant text-on-surface">
+              <span class="font-label text-label-sm text-on-surface-variant">Clip prediction:</span>
+              <span id="xai-clip-ef" class="font-mono text-mono-sm tabular-nums">--%</span>
+            </span>
+            <span id="xai-regime-pill" class="inline-flex items-center gap-1.5 px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant font-mono text-mono-sm text-on-surface-variant">
+              clean
+            </span>
+          </div>
+        </header>
+
+        <!-- Synchronized Side-by-Side Media Panels -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-gutter-xl">
+          <div class="flex flex-col gap-gutter-sm">
+            <div class="flex items-center justify-between">
+              <h2 class="font-title text-title-md text-on-surface">Original cineloop</h2>
+              <span class="font-mono text-mono-sm text-on-surface-variant">32 frames · 112×112</span>
+            </div>
+            <div class="w-full aspect-square max-w-[460px] mx-auto rounded bg-surface-container-lowest border border-outline-variant overflow-hidden flex items-center justify-center">
+              <img id="xai-raw-img" alt="Original 32-frame Apical 4-Chamber echocardiogram clip" class="w-full h-full object-contain">
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-gutter-sm">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <h2 class="font-title text-title-md text-on-surface">3D Grad-CAM overlay</h2>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer select-none font-label text-label-sm text-on-surface-variant">
+                <input id="toggle-svg-pointer" type="checkbox" checked class="rounded border-outline text-primary focus:ring-primary">
+                <span>Spatial pointer</span>
+              </label>
+            </div>
+            <div class="relative w-full aspect-square max-w-[460px] mx-auto rounded bg-surface-container-lowest border border-outline-variant overflow-hidden flex items-center justify-center">
+              <img id="xai-overlay-img" alt="3D Grad-CAM inferno attention overlay" class="w-full h-full object-contain">
+              <!-- Minimalist SVG Spatial Focus Overlay (viewBox matches 1:1 GIF frame coordinates) -->
+              <svg id="xai-svg-overlay" viewBox="0 0 100 100" class="absolute inset-0 w-full h-full pointer-events-none" aria-label="Grad-CAM spatial focus indicator"></svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dedicated Why This Was Flagged + Spatial Focus Telemetry -->
+        <div class="rounded-sm bg-surface-container-high border border-outline-variant p-gutter-lg grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-gutter-lg items-center">
+          <div class="flex flex-col gap-gutter-xs">
+            <span class="font-label text-label-sm uppercase tracking-wider text-on-surface">Why This Was Flagged</span>
+            <p id="xai-flag-reason" class="font-body text-body-sm text-on-surface-variant text-pretty">--</p>
+          </div>
+          <div class="grid grid-cols-3 gap-gutter-md shrink-0">
+            <div class="rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm text-center">
+              <div class="font-label text-label-sm text-on-surface-variant">Region</div>
+              <div id="xai-region-val" class="font-mono text-mono-sm text-on-surface mt-0.5">--</div>
+            </div>
+            <div class="rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm text-center">
+              <div class="font-label text-label-sm text-on-surface-variant">Peak (x, y)</div>
+              <div id="xai-peak-val" class="font-mono text-mono-sm text-on-surface tabular-nums mt-0.5">--</div>
+            </div>
+            <div class="rounded-sm bg-surface-container border border-outline-variant px-gutter-md py-gutter-sm text-center">
+              <div class="font-label text-label-sm text-on-surface-variant">Focus Area</div>
+              <div id="xai-area-val" class="font-mono text-mono-sm text-on-surface tabular-nums mt-0.5">--</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inferno Legend + Navigation -->
+        <div class="flex flex-wrap items-center justify-between gap-gutter-lg pt-gutter-sm border-t border-outline-variant">
+          <div class="flex items-center gap-gutter-sm flex-1 min-w-[240px] max-w-md">
+            <span class="font-label text-label-sm text-on-surface-variant">Low</span>
+            <div class="inferno-legend-bar flex-1 h-2 rounded-full border border-outline-variant/60" role="img" aria-label="Inferno colormap scale from low to high attention"></div>
+            <span class="font-label text-label-sm text-on-surface-variant">High attention</span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-gutter-md">
+            <button id="btn-back-to-analysis" type="button" class="font-label text-label-lg text-on-surface-variant hover:text-on-surface">
+              ← Back to analysis
+            </button>
+            <button id="btn-explain-new-study" type="button" class="px-gutter-lg py-gutter-xs rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg hover:border-primary transition-colors">
+              Analyze another study
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BENCHMARKS SECTION (dynamically hydrated from GET /api/benchmarks) -->
+    <section id="section-benchmarks" aria-label="Validation and robustness benchmarks" class="w-full max-w-[1320px] mx-auto px-4 sm:px-page-margin pb-section">
+      <div class="flex flex-col gap-gutter-lg">
+        <div class="flex flex-wrap items-baseline justify-between gap-gutter-sm">
+          <div>
+            <h2 class="font-headline text-headline-md text-on-surface">Validation &amp; POCUS Robustness Benchmarks</h2>
+            <p class="font-body text-body-sm text-on-surface-variant">Live metrics loaded from workstation benchmark artifacts (<span class="font-mono text-mono-sm">/api/benchmarks</span>).</p>
+          </div>
+          <span id="benchmarks-status" class="font-mono text-mono-sm text-on-surface-variant">Loading...</span>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-gutter-xl">
+          <!-- Card A: Test Set Performance -->
+          <article class="card-surface rounded-md border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <h3 class="font-title text-title-md text-on-surface">EchoNet-Dynamic Test Performance</h3>
+              <span id="bm-test-n" class="font-mono text-mono-sm text-on-surface-variant">N = --</span>
+            </div>
+            <div id="bm-test-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-gutter-md"></div>
+          </article>
+
+          <!-- Card B: 3D Grad-CAM Fidelity -->
+          <article class="card-surface rounded-md border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
+            <div class="flex items-center justify-between gap-gutter-sm">
+              <h3 class="font-title text-title-md text-on-surface">3D Grad-CAM Fidelity</h3>
+              <span id="bm-xai-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
+            </div>
+            <div id="bm-xai-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-gutter-md"></div>
+          </article>
+        </div>
+
+        <!-- Card C: POCUS Degradation Robustness Table -->
+        <article class="card-surface rounded-md border border-outline-variant p-gutter-xl flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h3 class="font-title text-title-md text-on-surface">Ultrasound Degradation Stress Test</h3>
+            <span id="bm-deg-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b border-outline-variant font-label text-label-sm text-on-surface-variant">
+                  <th class="py-gutter-sm pr-gutter-md">Regime</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">MAE (%)</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">ΔMAE</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">RMSE (%)</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">Pearson r</th>
+                  <th class="py-gutter-sm pl-gutter-sm text-right">Wilcoxon p</th>
+                </tr>
+              </thead>
+              <tbody id="bm-deg-tbody" class="font-mono text-mono-sm text-on-surface"></tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Minimal Research Footer -->
+    <footer class="w-full px-4 sm:px-page-margin py-gutter-lg text-center border-t border-outline-variant/60 mt-auto">
+      <span class="font-body text-body-sm text-on-surface-variant">
+        CardioAI · AI-based echocardiography research system · Not a standalone clinical diagnostic device
+      </span>
+    </footer>
+
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
+
