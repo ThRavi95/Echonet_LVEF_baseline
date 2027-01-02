@@ -1,30 +1,33 @@
 """
 EchoNet-Dynamic Clinical AI Workstation
 ========================================
-Minimalist, Modern Diagnostic Interface for:
-  • Automated Continuous LVEF Estimation (R(2+1)D-18)
-  • Heart Failure Risk Stratification & Clinical Alerts
-  • Dual Input Modes: Upload Cineloop & Select Random Sample
-  • On-Demand 3D Grad-CAM Explainability Visualization
-  • One-Click Diagnostic Report Export (JSON / TXT / GIF)
+Minimalist, Modern Research-Screening Interface for:
+  • Automated Matched 4-Clip LVEF Estimation
+  • Dynamic VAL-Fitted Calibration & Screening Flags (when present)
+  • Input Sector / Contrast / Motion Quality Gate
+  • On-Demand Single-Clip `dir_layercam` (`layer3`) Explainability
+  • One-Click Report Export (JSON / TXT / GIF)
 
 Usage:
     python app.py [port] [checkpoint_path]     # default: 8501
 """
+import atexit
 import base64
 import io
 import json
+import mimetypes
 import os
 import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import mimetypes
+from typing import Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import matplotlib
@@ -65,6 +68,102 @@ def _find_checkpoint(cli_arg: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Upload Validation & Disk-Backed Temp Cache
+# ---------------------------------------------------------------------------
+_ALLOWED_UPLOAD_EXTS = (".mp4", ".avi", ".npy")
+_MAX_UPLOAD_FILES = 10
+_UPLOAD_TTL_SECONDS = 30 * 60  # 30 minutes
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+_MAX_JSON_BYTES = 1 * 1024 * 1024  # 1 MB
+
+_UPLOAD_CACHE_DIR = tempfile.mkdtemp(prefix="cardioai_uploads_")
+_UPLOAD_INDEX: OrderedDict = OrderedDict()
+_UPLOAD_LOCK = threading.Lock()
+_ESTIMATOR_LOCK = threading.Lock()
+estimator: Optional[LVEFEstimator] = None
+
+
+def _cleanup_upload_cache_dir() -> None:
+    shutil.rmtree(_UPLOAD_CACHE_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_upload_cache_dir)
+
+
+def _safe_unlink(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _validate_upload_bytes(filename: str, raw_bytes: bytes) -> Tuple[bool, str]:
+    """Validate upload extension (.mp4, .avi, .npy) and header magic bytes."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in _ALLOWED_UPLOAD_EXTS:
+        return (
+            False,
+            f"Unsupported file extension '{ext or '(none)'}'. Allowed: .mp4, .avi, .npy",
+        )
+    if not raw_bytes:
+        return False, "Uploaded file is empty."
+
+    if ext == ".mp4":
+        if len(raw_bytes) < 12 or raw_bytes[4:8] != b"ftyp":
+            return False, "Invalid .mp4 file header (missing 'ftyp' box signature)."
+    elif ext == ".avi":
+        if len(raw_bytes) < 12 or raw_bytes[0:4] != b"RIFF" or raw_bytes[8:12] != b"AVI ":
+            return False, "Invalid .avi file header (missing 'RIFF' / 'AVI ' signature)."
+    elif ext == ".npy":
+        if len(raw_bytes) < 10 or raw_bytes[0:6] != b"\x93NUMPY":
+            return False, "Invalid .npy file header (missing NumPy magic signature)."
+
+    return True, ""
+
+
+def _prune_upload_cache_locked(now: Optional[float] = None) -> None:
+    """Evict expired (>30 min TTL) and excess (>10 files) upload entries. Caller holds _UPLOAD_LOCK."""
+    ts = time.time() if now is None else now
+    expired_ids = [
+        uid
+        for uid, entry in _UPLOAD_INDEX.items()
+        if (ts - entry["created_at"]) > _UPLOAD_TTL_SECONDS
+    ]
+    for uid in expired_ids:
+        entry = _UPLOAD_INDEX.pop(uid)
+        _safe_unlink(entry["path"])
+
+    while len(_UPLOAD_INDEX) > _MAX_UPLOAD_FILES:
+        _, oldest = _UPLOAD_INDEX.popitem(last=False)
+        _safe_unlink(oldest["path"])
+
+
+def _store_upload_on_disk(filename: str, raw_bytes: bytes) -> str:
+    """Persist validated upload bytes to bounded disk-backed temp cache under UUID key."""
+    safe_name = os.path.basename(filename) or "upload.avi"
+    ext = os.path.splitext(safe_name)[1].lower()
+    upload_id = str(uuid.uuid4())
+    disk_path = os.path.join(_UPLOAD_CACHE_DIR, f"{upload_id}{ext}")
+    with open(disk_path, "wb") as f:
+        f.write(raw_bytes)
+
+    now = time.time()
+    with _UPLOAD_LOCK:
+        _prune_upload_cache_locked(now)
+        _UPLOAD_INDEX[upload_id] = {
+            "filename": safe_name,
+            "path": disk_path,
+            "created_at": now,
+            "size": len(raw_bytes),
+        }
+        _UPLOAD_INDEX.move_to_end(upload_id)
+        _prune_upload_cache_locked(now)
+
+    return upload_id
+
+
+# ---------------------------------------------------------------------------
 # GIF Rendering Helpers
 # ---------------------------------------------------------------------------
 def _render_raw_gif(raw_frames: np.ndarray, duration_ms: int = 55) -> str:
@@ -95,11 +194,9 @@ def _render_gradcam_gif(
     threshold: float = 0.35,
 ) -> str:
     """
-    Overlay 3D Grad-CAM saliency onto grayscale echocardiogram frames using
-    a single perceptually uniform colormap (``inferno``) and thresholded alpha
-    blending so pixels below ``threshold`` stay pure B-mode grayscale
-    (alpha = 0.0) while opacity ramps smoothly from 0.0 to ``alpha`` over
-    high-influence regions (``threshold`` to 1.0).
+    Overlay 3D saliency onto grayscale echocardiogram frames using the
+    perceptually uniform ``inferno`` colormap with thresholded alpha blending
+    so pixels below ``threshold`` remain pure B-mode grayscale.
     """
     T, H, W, _ = raw_frames.shape
     if hasattr(matplotlib, "colormaps"):
@@ -115,7 +212,6 @@ def _render_gradcam_gif(
         hm_slice = np.clip(heatmap_3d[t], 0.0, 1.0)
         colored_hm = cmap(hm_slice)[:, :, :3]
 
-        # Thresholded alpha mask: untouched B-mode below threshold, smooth ramp above
         norm_sal = np.clip((hm_slice - threshold) / denom, 0.0, 1.0)
         alpha_map = (norm_sal * alpha)[..., np.newaxis]
 
@@ -157,17 +253,13 @@ _STATIC_MIME_OVERRIDES = {
 }
 
 
+class _PayloadTooLargeError(Exception):
+    pass
+
+
 # ---------------------------------------------------------------------------
 # HTTP Server Handler
 # ---------------------------------------------------------------------------
-_MAX_UPLOAD_ITEMS = 20
-_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
-_UPLOAD_STORE: OrderedDict = OrderedDict()
-_UPLOAD_LOCK = threading.Lock()
-_ESTIMATOR_LOCK = threading.Lock()
-estimator: LVEFEstimator = None
-
-
 class MinimalClinicalHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, data: dict, status: int = 200) -> None:
@@ -175,6 +267,10 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 413:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -182,10 +278,24 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         content_length_hdr = self.headers.get("Content-Length")
         if content_length_hdr is None:
             return {}
-        length = int(content_length_hdr)
-        if length <= 0:
+        try:
+            length = int(content_length_hdr)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length < 0:
+            raise ValueError("Negative Content-Length header")
+        if length == 0:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        if length > _MAX_JSON_BYTES:
+            raise _PayloadTooLargeError(
+                f"JSON body exceeds maximum size of {_MAX_JSON_BYTES // (1024 * 1024)} MB."
+            )
+        raw = self.rfile.read(length)
+        if len(raw) > _MAX_JSON_BYTES:
+            raise _PayloadTooLargeError(
+                f"JSON body exceeds maximum size of {_MAX_JSON_BYTES // (1024 * 1024)} MB."
+            )
+        return json.loads(raw.decode("utf-8"))
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -257,22 +367,45 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
 
     def _handle_benchmarks(self) -> None:
         outputs_dir = os.path.join(REPO_ROOT, "outputs")
-        candidates = {
-            "test_metrics": ["test_metrics.json"],
-            "xai_metrics": ["xai_metrics_layer3_abs_v2.json", "xai_metrics.json"],
-            "degradation_metrics": ["degradation_metrics.json"],
-        }
-        payload = {}
-        for key, filenames in candidates.items():
-            for fname in filenames:
-                fpath = os.path.join(outputs_dir, fname)
-                if os.path.exists(fpath):
-                    try:
-                        with open(fpath, "r", encoding="utf-8") as f:
-                            payload[key] = json.load(f)
-                        break
-                    except Exception:
-                        continue
+
+        def _load_json(filename: str) -> Optional[dict]:
+            fpath = os.path.join(outputs_dir, filename)
+            if not os.path.isfile(fpath):
+                return None
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return None
+
+        payload: dict = {}
+        for key, fname in (
+            ("test_metrics", "test_metrics.json"),
+            ("val_metrics", "val_metrics.json"),
+            ("degradation_metrics", "degradation_metrics.json"),
+            ("calibration_4clip", "calibration_4clip.json"),
+            ("joint_degradation_xai", "joint_degradation_xai.json"),
+        ):
+            data = _load_json(fname)
+            if data is not None:
+                payload[key] = data
+
+        camus = _load_json("camus_external_validation.json")
+        if camus is not None:
+            # Strip bulky per_patient list for fast UI delivery while preserving all summary stats
+            payload["camus_external_validation"] = {
+                k: v for k, v in camus.items() if k != "per_patient"
+            }
+
+        # Strict faithful XAI policy: ONLY serve xai_metrics_dir_layercam.json
+        dir_xai = _load_json("xai_metrics_dir_layercam.json")
+        if dir_xai is not None:
+            payload["xai_metrics"] = dir_xai
+            payload["xai_status"] = "available"
+        else:
+            payload["xai_metrics"] = None
+            payload["xai_status"] = "pending_dir_layercam"
+
         self._send_json(payload)
 
     def _handle_list_samples(self) -> None:
@@ -288,7 +421,9 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
 
         fname = os.path.basename(sample_path)
         try:
-            clip = load_video_clip(sample_path, start_frame=0, num_frames=16, stride=2, target_size=112)
+            clip = load_video_clip(
+                sample_path, start_frame=0, num_frames=16, stride=2, target_size=112
+            )
             clip_unnorm = np.clip(clip * 0.18 + 0.12, 0.0, 1.0)
             gif_b64 = _render_raw_gif(clip_unnorm, duration_ms=55)
             self._send_json({"filename": fname, "gif": gif_b64})
@@ -346,35 +481,31 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Upload exceeds maximum size of 50 MB"}, 413)
             return
 
-        upload_id = str(uuid.uuid4())
-        with _UPLOAD_LOCK:
-            _UPLOAD_STORE[upload_id] = {"filename": fname, "data": raw_bytes}
-            _UPLOAD_STORE.move_to_end(upload_id)
-            while len(_UPLOAD_STORE) > _MAX_UPLOAD_ITEMS:
-                _UPLOAD_STORE.popitem(last=False)
+        valid, err_msg = _validate_upload_bytes(fname, raw_bytes)
+        if not valid:
+            self._send_json({"error": err_msg}, 400)
+            return
 
-        # Only return status - no upfront video sample shown for upload mode
+        upload_id = _store_upload_on_disk(fname, raw_bytes)
         self._send_json({"status": "ok", "upload_id": upload_id, "filename": fname})
 
-    def _resolve_video_path(self, fname: str, upload_id: str = "") -> tuple:
-        # Check UUID-keyed upload store first
+    def _resolve_video_path(self, fname: str, upload_id: str = "") -> Tuple[str, Optional[str]]:
         if upload_id:
             with _UPLOAD_LOCK:
-                entry = _UPLOAD_STORE.get(upload_id)
-                if entry is not None:
-                    _UPLOAD_STORE.move_to_end(upload_id)
+                _prune_upload_cache_locked()
+                entry = _UPLOAD_INDEX.get(upload_id)
+                if entry is not None and os.path.isfile(entry["path"]):
+                    _UPLOAD_INDEX.move_to_end(upload_id)
                     safe_name = os.path.basename(entry["filename"]) or "upload.avi"
-                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
+                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_req_")
                     tmp_path = os.path.join(tmp_dir, safe_name)
-                    with open(tmp_path, "wb") as f:
-                        f.write(entry["data"])
+                    shutil.copy2(entry["path"], tmp_path)
                     return tmp_path, tmp_dir
 
         safe_name = os.path.basename(fname)
         if not safe_name:
             raise FileNotFoundError("Video filename or upload_id is required.")
 
-        # Check in test_videos directory
         test_dir = os.path.join(REPO_ROOT, "data", "test_videos")
         candidate = os.path.join(test_dir, safe_name)
         if os.path.exists(candidate):
@@ -385,16 +516,15 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         if os.path.exists(candidate_npy):
             return candidate_npy, None
 
-        # Fallback: match most recent entry by filename inside bounded upload store
         with _UPLOAD_LOCK:
-            for uid in reversed(list(_UPLOAD_STORE.keys())):
-                entry = _UPLOAD_STORE[uid]
-                if os.path.basename(entry["filename"]) == safe_name:
-                    _UPLOAD_STORE.move_to_end(uid)
-                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_")
+            _prune_upload_cache_locked()
+            for uid in reversed(list(_UPLOAD_INDEX.keys())):
+                entry = _UPLOAD_INDEX[uid]
+                if os.path.basename(entry["filename"]) == safe_name and os.path.isfile(entry["path"]):
+                    _UPLOAD_INDEX.move_to_end(uid)
+                    tmp_dir = tempfile.mkdtemp(prefix="cardioai_req_")
                     tmp_path = os.path.join(tmp_dir, safe_name)
-                    with open(tmp_path, "wb") as f:
-                        f.write(entry["data"])
+                    shutil.copy2(entry["path"], tmp_path)
                     return tmp_path, tmp_dir
 
         raise FileNotFoundError(f"Video file '{safe_name}' not found.")
@@ -402,6 +532,9 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
     def _handle_predict(self) -> None:
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as exc:
+            self._send_json({"error": str(exc)}, 413)
+            return
         except (ValueError, UnicodeDecodeError) as exc:
             self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
             return
@@ -471,6 +604,9 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
     def _handle_explain(self) -> None:
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as exc:
+            self._send_json({"error": str(exc)}, 413)
+            return
         except (ValueError, UnicodeDecodeError) as exc:
             self._send_json({"error": f"Invalid JSON body: {exc}"}, 400)
             return
@@ -478,6 +614,8 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         fname = body.get("filename", "")
         upload_id = body.get("upload_id", "")
         degradation_regime = body.get("degradation_regime", "clean") or "clean"
+        clip_index = body.get("clip_index")
+        start_frame = body.get("start_frame")
 
         if not fname and not upload_id:
             self._send_json({"error": "Missing filename or upload_id"}, 400)
@@ -496,12 +634,17 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
         try:
             target_path, tmp_dir = self._resolve_video_path(fname, upload_id=upload_id)
             with _ESTIMATOR_LOCK:
-                raw_frames, heatmap_3d, clip_ef, spatial_focus = estimator.explain(
+                details = estimator.explain_detailed(
                     target_path,
-                    start_frame=0,
+                    start_frame=int(start_frame) if start_frame is not None else None,
+                    clip_index=int(clip_index) if clip_index is not None else None,
+                    target_layer="layer3",
+                    cam_mode="dir_layercam",
                     degradation_regime=degradation_regime,
-                    return_spatial_focus=True,
                 )
+
+            raw_frames = details["raw_frames"]
+            heatmap_3d = details["heatmap_3d"]
             raw_gif = _render_raw_gif(raw_frames, duration_ms=55)
             xai_gif = _render_gradcam_gif(
                 raw_frames,
@@ -515,15 +658,32 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
             report_gen = ClinicalReportGenerator()
             report_dict = report_gen.generate_report(
                 patient_id=os.path.basename(target_path),
-                predicted_ef=clip_ef,
+                predicted_ef=float(details["overall_lvef"]),
                 degradation_applied=(
                     degradation_regime if degradation_regime != "clean" else None
                 ),
+                quality_warning=bool(details["quality_warning"]),
+                quality_reason=details["quality_reason"],
+                calibrated_lvef=details["calibrated_lvef"],
             )
 
             classification = report_dict["classification"]
             response_data = {
-                "predicted_lvef": round(clip_ef, 1),
+                "overall_lvef": details["overall_lvef"],
+                "explained_clip_lvef": details["explained_clip_lvef"],
+                "predicted_lvef": details["overall_lvef"],  # Keep alias aligned to 4-clip overall
+                "clip_index": details["clip_index"],
+                "start_frame": details["start_frame"],
+                "num_clips": details["num_clips"],
+                "target_layer": details["target_layer"],
+                "cam_mode": details["cam_mode"],
+                "calibration_available": details["calibration_available"],
+                "calibrated_lvef": details["calibrated_lvef"],
+                "calibration_source": details["calibration_source"],
+                "screening_flags": details["screening_flags"],
+                "quality_warning": details["quality_warning"],
+                "quality_reason": details["quality_reason"],
+                "quality_metrics": details["quality_metrics"],
                 "heart_risk_level": classification.get("heart_risk_level", "Undetermined"),
                 "clinical_category": classification["phenotype"],
                 "badge_color": classification["badge_color"],
@@ -531,7 +691,7 @@ class MinimalClinicalHandler(BaseHTTPRequestHandler):
                 "summary": report_dict["narrative"],
                 "report": report_dict,
                 "degradation_regime": degradation_regime,
-                "spatial_focus": spatial_focus,
+                "spatial_focus": details["spatial_focus"],
                 "raw_gif": raw_gif,
                 "xai_gif": xai_gif,
             }

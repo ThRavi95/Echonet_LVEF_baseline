@@ -176,9 +176,18 @@
     }
   }
 
+  function formatScreeningStatus(flags) {
+    if (!flags) return '';
+    const hits = [];
+    if (flags.ef_lt_35 && flags.ef_lt_35.screen_positive_calibrated) hits.push('<35%');
+    else if (flags.ef_lt_40 && flags.ef_lt_40.screen_positive_calibrated) hits.push('<40%');
+    else if (flags.ef_lt_50 && flags.ef_lt_50.screen_positive_calibrated) hits.push('<50%');
+    return hits.length > 0 ? `Screen+ (${hits.join(', ')})` : 'Screen−';
+  }
+
   function renderPrediction(data) {
     state.predictPayload = data;
-    const ef = Number(data.predicted_lvef);
+    const ef = Number(data.overall_lvef ?? data.predicted_lvef);
     const activeRegime = data.degradation_regime || state.regime || 'clean';
     state.regime = activeRegime;
 
@@ -190,6 +199,30 @@
     $('out-ef-value').textContent = Number.isFinite(ef) ? `${ef.toFixed(1)}%` : '--%';
     $('out-ase-label').textContent = data.ase_classification || '--';
 
+    // Show VAL-calibrated LVEF & screening flag ONLY when calibration_available=true
+    const calRow = $('out-calibration-row');
+    if (calRow) {
+      if (data.calibration_available && data.calibrated_lvef !== null && data.calibrated_lvef !== undefined) {
+        $('out-cal-ef-value').textContent = `${Number(data.calibrated_lvef).toFixed(1)}%`;
+        $('out-screening-status').textContent = formatScreeningStatus(data.screening_flags);
+        calRow.hidden = false;
+      } else {
+        calRow.hidden = true;
+      }
+    }
+
+    // Quality Gate warning banner
+    const qcBox = $('out-quality-warning');
+    const qcReason = $('out-quality-reason');
+    if (qcBox && qcReason) {
+      if (data.quality_warning) {
+        qcReason.textContent = data.quality_reason || 'Low-quality or non-sector input detected.';
+        qcBox.hidden = false;
+      } else {
+        qcBox.hidden = true;
+      }
+    }
+
     const report = data.report || {};
     const cls = report.classification || {};
     applyRiskBadgeStyles(cls.severity, data.heart_risk_level, data.badge_color);
@@ -199,9 +232,11 @@
       state.explainPayload &&
       state.explainPayload.spatial_focus &&
       (state.explainPayload.degradation_regime || 'clean') === activeRegime;
-    $('out-simple-reason').textContent = expMatches
-      ? state.explainPayload.spatial_focus.flag_reason
-      : getPlainEnglishReason(ef);
+    $('out-simple-reason').textContent = data.quality_warning
+      ? (data.quality_reason || 'Quality gate abstained due to low-quality input.')
+      : (expMatches
+          ? state.explainPayload.spatial_focus.flag_reason
+          : getPlainEnglishReason(ef));
 
     // Smooth gauge pin position
     const pin = $('out-gauge-pin');
@@ -218,11 +253,12 @@
       rawImg.removeAttribute('src');
     }
 
-    // Show key clinical alert when high risk
+    // Show key research-screening alert when triggered
     const alertsBox = $('out-alerts-container');
     alertsBox.replaceChildren();
     const alerts = Array.isArray(report.clinical_alerts) ? report.clinical_alerts : [];
-    const primaryAlert = alerts.find((m) => /CRITICAL|URGENT/i.test(m)) || (ef < 35.0 ? alerts[0] : null);
+    const primaryAlert = alerts.find((m) => /SCREENING FLAG|PRIORITY REVIEW|CRITICAL|URGENT/i.test(m))
+      || (ef < 35.0 ? alerts.find((m) => !/ABSTENTION/i.test(m)) : null);
     if (primaryAlert) {
       const div = document.createElement('div');
       div.className = 'rounded-sm bg-risk-high-container border border-risk-high/30 border-l-4 border-l-risk-high px-gutter-lg py-gutter-sm font-body text-body-sm text-on-risk-high-container';
@@ -275,14 +311,37 @@
 
   function renderExplain(data) {
     state.explainPayload = data;
-    const multiEf = state.predictPayload ? Number(state.predictPayload.predicted_lvef) : NaN;
-    const clipEf = Number(data.predicted_lvef);
+    const overallEf = Number(
+      data.overall_lvef ?? (state.predictPayload ? state.predictPayload.overall_lvef ?? state.predictPayload.predicted_lvef : NaN)
+    );
+    const clipEf = Number(data.explained_clip_lvef);
     const activeRegime = data.degradation_regime || state.regime || 'clean';
 
-    $('xai-multiclip-ef').textContent = Number.isFinite(multiEf)
-      ? `${multiEf.toFixed(1)}%`
-      : (Number.isFinite(clipEf) ? `${clipEf.toFixed(1)}%` : '--%');
+    // Always display 4-clip overall LVEF separately from single explained-clip LVEF
+    $('xai-multiclip-ef').textContent = Number.isFinite(overallEf) ? `${overallEf.toFixed(1)}%` : '--%';
+    const clipLabelEl = $('xai-clip-label');
+    if (clipLabelEl) {
+      const idxPart = data.clip_index !== null && data.clip_index !== undefined ? ` #${Number(data.clip_index) + 1}` : '';
+      const framePart = data.start_frame !== null && data.start_frame !== undefined ? ` (f${data.start_frame})` : '';
+      clipLabelEl.textContent = `Explained Clip${idxPart}${framePart}:`;
+    }
+    const clipEfEl = $('xai-clip-ef');
+    if (clipEfEl) {
+      clipEfEl.textContent = Number.isFinite(clipEf) ? `${clipEf.toFixed(1)}%` : '--%';
+    }
     $('xai-regime-pill').textContent = REGIME_LABELS[activeRegime] || activeRegime;
+
+    // Quality Gate warning banner on Explain view
+    const qcBox = $('xai-quality-warning');
+    const qcReason = $('xai-quality-reason');
+    if (qcBox && qcReason) {
+      if (data.quality_warning) {
+        qcReason.textContent = data.quality_reason || 'Low-quality or non-sector input detected.';
+        qcBox.hidden = false;
+      } else {
+        qcBox.hidden = true;
+      }
+    }
 
     if (data.raw_gif) {
       $('xai-raw-img').src = `data:image/gif;base64,${data.raw_gif}`;
@@ -302,7 +361,7 @@
       ? `${region} · ${areaPct.toFixed(1)}% highlighted`
       : region;
 
-    const reason = sf.flag_reason || getPlainEnglishReason(multiEf || clipEf);
+    const reason = sf.flag_reason || getPlainEnglishReason(overallEf || clipEf);
     $('xai-flag-reason').textContent = reason;
     $('out-simple-reason').textContent = reason;
 
@@ -340,14 +399,21 @@
       const data = await res.json();
       state.benchmarksLoaded = true;
 
-      const available = Object.keys(data).length;
+      const available = Object.entries(data).filter(([k, v]) => k !== 'xai_status' && v !== null).length;
       $('benchmarks-status').textContent = `${available} artifact(s) loaded`;
 
       const testGrid = $('bm-test-grid');
       testGrid.replaceChildren();
       const tm = data.test_metrics;
+      const vm = data.val_metrics;
       if (tm) {
-        $('bm-test-n').textContent = `N = ${tm.sample_count ?? '--'}`;
+        $('bm-test-n').textContent = `TEST · N = ${tm.sample_count ?? '--'}`;
+        const protoEl = $('bm-test-protocol');
+        if (protoEl) {
+          protoEl.textContent = vm
+            ? `Split: TEST (N=${tm.sample_count ?? '--'}) · VAL MAE: ${fmt(vm.mae, 2, '%')} (N=${vm.sample_count ?? '--'}) · 4-clip`
+            : `Split: TEST (N=${tm.sample_count ?? '--'}) · 4-clip average`;
+        }
         testGrid.appendChild(makeMetricTile('MAE', fmt(tm.mae, 2, '%')));
         testGrid.appendChild(makeMetricTile('RMSE', fmt(tm.rmse, 2, '%')));
         testGrid.appendChild(makeMetricTile('Pearson r', fmt(tm.pearson_r, 3)));
@@ -361,20 +427,30 @@
       const xaiGrid = $('bm-xai-grid');
       xaiGrid.replaceChildren();
       const xm = data.xai_metrics;
+      const xaiProtoEl = $('bm-xai-protocol');
       if (xm) {
-        $('bm-xai-meta').textContent = `N = ${xm.evaluated_samples ?? '--'}`;
+        $('bm-xai-meta').textContent = `TEST · N = ${xm.evaluated_samples ?? '--'}`;
+        if (xaiProtoEl) {
+          xaiProtoEl.textContent = `Split: TEST · Layer: ${xm.target_layer || 'layer3'} · Mode: ${xm.cam_mode || 'dir_layercam'} · ${xm.clip_protocol || 'single phase-aligned clip'}`;
+        }
         const ov = xm.overall_fidelity || {};
         const wallOv = (xm.myocardial_wall_metrics || {}).overall_fidelity || {};
-        const redOv = ((xm.reduced_ef_metrics || {}).cavity_metrics || {}).overall_fidelity || {};
 
         xaiGrid.appendChild(makeMetricTile('Cavity IoU', fmt(ov.iou_mean, 3)));
         xaiGrid.appendChild(makeMetricTile('Cavity Dice', fmt(ov.dice_mean, 3)));
         xaiGrid.appendChild(makeMetricTile('Pointing Hit', fmtPct(ov.pointing_game_accuracy, 1)));
         xaiGrid.appendChild(makeMetricTile('Wall IoU', fmt(wallOv.iou_mean, 3)));
-        xaiGrid.appendChild(makeMetricTile('Wall Hit', fmtPct(wallOv.pointing_game_accuracy, 1)));
-        xaiGrid.appendChild(makeMetricTile('Reduced-EF Hit', fmtPct(redOv.pointing_game_accuracy, 1)));
+        xaiGrid.appendChild(makeMetricTile('Edge ≤4px', fmtPct(xm.border_peak_rate, 1)));
+        xaiGrid.appendChild(makeMetricTile('Out-of-Fan', fmtPct(xm.out_of_fan_peak_rate, 1)));
       } else {
-        $('bm-xai-meta').textContent = 'Unavailable';
+        $('bm-xai-meta').textContent = data.xai_status === 'pending_dir_layercam' ? 'Pending' : 'Unavailable';
+        if (xaiProtoEl) {
+          xaiProtoEl.textContent = 'Layer: layer3 · Mode: dir_layercam · Legacy layer3+abs JSON intentionally withheld';
+        }
+        const note = document.createElement('div');
+        note.className = 'col-span-full rounded-sm bg-surface-container border border-outline-variant p-gutter-md font-body text-body-sm text-on-surface-variant';
+        note.textContent = 'Pending dir_layercam evaluation (outputs/xai_metrics_dir_layercam.json not yet generated).';
+        xaiGrid.appendChild(note);
       }
 
       const tbody = $('bm-deg-tbody');
@@ -382,6 +458,10 @@
       const dm = data.degradation_metrics;
       if (dm && dm.regimes) {
         $('bm-deg-meta').textContent = `${dm.split || 'TEST'} · N = ${dm.n_samples ?? '--'}`;
+        const degProtoEl = $('bm-deg-protocol');
+        if (degProtoEl) {
+          degProtoEl.textContent = `Split: ${dm.split || 'TEST'} · Clip mode: ${dm.num_clips || 4}-clip (${dm.num_frames || 32}f, stride ${dm.stride || 2}) · Pre-norm [0,1]`;
+        }
         Object.entries(dm.regimes).forEach(([key, r]) => {
           const tr = document.createElement('tr');
           tr.className = 'border-b border-outline-variant/60 last:border-b-0 hover:bg-surface-container-high/60';
@@ -420,6 +500,92 @@
         });
       } else {
         $('bm-deg-meta').textContent = 'Unavailable';
+      }
+
+      // Dynamic Card D: Matched 4-Clip Calibration & ROC Screening
+      const calCard = $('bm-cal-card');
+      const calGrid = $('bm-cal-grid');
+      if (calCard && calGrid) {
+        calGrid.replaceChildren();
+        const cal = data.calibration_4clip;
+        if (cal) {
+          const params = cal.calibration_params || {};
+          const tmCal = (cal.test_metrics || {}).calibrated || {};
+          const s50 = (cal.screening || {}).ef_lt_50 || {};
+          const s40 = (cal.screening || {}).ef_lt_40 || {};
+          $('bm-cal-meta').textContent = `VAL N=${cal.n_val ?? '--'} · TEST N=${cal.n_test ?? '--'}`;
+          calGrid.appendChild(makeMetricTile('OLS Slope', fmt(params.slope, 4)));
+          calGrid.appendChild(makeMetricTile('OLS Intercept', fmt(params.intercept, 3)));
+          calGrid.appendChild(makeMetricTile('TEST Cal MAE', fmt(tmCal.mae, 2, '%')));
+          calGrid.appendChild(makeMetricTile('TEST AUC <50% / <40%', `${fmt(s50.test_roc_auc_raw, 3)} / ${fmt(s40.test_roc_auc_raw, 3)}`));
+          calCard.hidden = false;
+        } else {
+          calCard.hidden = true;
+        }
+      }
+
+      // Dynamic Card E: CAMUS External Validation (N=500)
+      const camusCard = $('bm-camus-card');
+      const camusGrid = $('bm-camus-grid');
+      if (camusCard && camusGrid) {
+        camusGrid.replaceChildren();
+        const camus = data.camus_external_validation;
+        if (camus) {
+          const raw = camus.raw_metrics || {};
+          const calM = camus.calibrated_metrics || {};
+          const auc = camus.screening_auc || {};
+          const extXai = camus.external_xai_dir_layercam || {};
+          $('bm-camus-meta').textContent = `External · N = ${raw.n ?? 500}`;
+          const camProto = $('bm-camus-protocol');
+          if (camProto) {
+            camProto.textContent = `${camus.dataset || 'CAMUS zero-shot'} · Cal source: ${camus.calibration_source || 'EchoNet VAL'}`;
+          }
+          camusGrid.appendChild(makeMetricTile('Raw MAE / Cal MAE', `${fmt(raw.mae, 2, '%')} / ${fmt(calM.mae, 2, '%')}`));
+          camusGrid.appendChild(makeMetricTile('Pearson r / Bias', `${fmt(raw.r, 3)} / ${fmt(raw.bias, 2, '%')}`));
+          camusGrid.appendChild(makeMetricTile('AUC <50% / <40% / <35%', `${fmt((auc.ef_lt_50 || {}).roc_auc, 3)} / ${fmt((auc.ef_lt_40 || {}).roc_auc, 3)} / ${fmt((auc.ef_lt_35 || {}).roc_auc, 3)}`));
+          camusGrid.appendChild(makeMetricTile('Wall IoU / Hit (dir_layercam)', `${fmt(extXai.lv_cavity_plus_myo_iou, 3)} / ${fmtPct(extXai.lv_cavity_plus_myo_pointing_acc, 1)}`));
+          camusCard.hidden = false;
+        } else {
+          camusCard.hidden = true;
+        }
+      }
+
+      // Dynamic Card F: Joint Degradation + Faithful XAI
+      const jointCard = $('bm-joint-card');
+      const jointBody = $('bm-joint-tbody');
+      if (jointCard && jointBody) {
+        jointBody.replaceChildren();
+        const jd = data.joint_degradation_xai;
+        if (jd && jd.regimes) {
+          $('bm-joint-meta').textContent = `${jd.split || 'TEST'} · N = ${jd.evaluated_samples ?? '--'}`;
+          const jProto = $('bm-joint-protocol');
+          if (jProto) {
+            jProto.textContent = `Split: ${jd.split || 'TEST'} · Layer: ${jd.target_layer || 'layer3'} · Mode: ${jd.cam_mode || 'dir_layercam'} · Protocol: ${jd.clip_protocol || 'single phase-aligned clip'}`;
+          }
+          Object.entries(jd.regimes).forEach(([key, r]) => {
+            const tr = document.createElement('tr');
+            tr.className = 'border-b border-outline-variant/60 last:border-b-0 hover:bg-surface-container-high/60';
+            const cells = [
+              { text: r.label || REGIME_LABELS[key] || key, cls: 'py-gutter-sm pr-gutter-md font-body text-body-sm text-on-surface' },
+              { text: fmt(r.mae, 2), cls: 'py-gutter-sm px-gutter-sm text-right tabular-nums' },
+              { text: fmt(r.cavity_iou, 4), cls: 'py-gutter-sm px-gutter-sm text-right tabular-nums' },
+              { text: fmt(r.wall_iou, 4), cls: 'py-gutter-sm px-gutter-sm text-right tabular-nums' },
+              { text: fmtPct(r.wall_pointing_game, 1), cls: 'py-gutter-sm px-gutter-sm text-right tabular-nums' },
+              { text: fmtPct(r.border_peak_rate, 1), cls: 'py-gutter-sm px-gutter-sm text-right tabular-nums' },
+              { text: fmtPct(r.out_of_fan_peak_rate, 1), cls: 'py-gutter-sm pl-gutter-sm text-right tabular-nums' },
+            ];
+            cells.forEach((c) => {
+              const td = document.createElement('td');
+              td.className = c.cls;
+              td.textContent = c.text;
+              tr.appendChild(td);
+            });
+            jointBody.appendChild(tr);
+          });
+          jointCard.hidden = false;
+        } else {
+          jointCard.hidden = true;
+        }
       }
     } catch {
       $('benchmarks-status').textContent = 'Failed to load benchmarks';
@@ -722,8 +888,14 @@
         prediction: state.predictPayload,
         focus_map: state.explainPayload
           ? {
-              predicted_lvef: state.explainPayload.predicted_lvef,
+              overall_lvef: state.explainPayload.overall_lvef,
+              explained_clip_lvef: state.explainPayload.explained_clip_lvef,
+              clip_index: state.explainPayload.clip_index,
+              start_frame: state.explainPayload.start_frame,
+              target_layer: state.explainPayload.target_layer,
+              cam_mode: state.explainPayload.cam_mode,
               degradation_regime: state.explainPayload.degradation_regime,
+              quality_warning: state.explainPayload.quality_warning,
               spatial_focus: state.explainPayload.spatial_focus,
             }
           : null,

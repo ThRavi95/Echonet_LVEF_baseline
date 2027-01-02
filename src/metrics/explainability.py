@@ -31,23 +31,30 @@ class GradCAM3D:
     Args:
         model: Trained PyTorch 3D CNN / spatiotemporal model (e.g. EchoNetR2Plus1D).
         target_layer: The target convolutional layer/module to hook into. Supports
-                      explicit nn.Module or layer name strings such as "layer4"
-                      (default) and "layer3" (8x14x14 spatiotemporal resolution).
-                      If None, automatically resolves `model.layer4`,
-                      `model.backbone.layer4`, or `model.get_last_conv_layer()`.
+                      explicit nn.Module or layer name strings such as "layer3"
+                      (default, 8x14x14 spatiotemporal resolution) and "layer4".
+                      If None, automatically resolves `model.backbone.layer3`,
+                      `model.layer3`, `model.layer4`, `model.backbone.layer4`,
+                      or `model.get_last_conv_layer()`.
         cam_mode: Activation polarity mode for continuous regression Grad-CAM:
+                  - "dir_layercam": Signed LayerCAM S = sum_c(G * A), trilinearly
+                    upsampled BEFORE ReLU(d * S) where d = -1 if y_hat < dir_threshold
+                    else +1 (default, faithful sign-cancellation-preserving mode)
                   - "relu": F.relu(sum(mean(grad) * act)) (positive gradients only, baseline)
                   - "abs": sum(mean(|grad|) * |act|) (bidirectional magnitude before pooling/weighting)
                   - "neg_relu": F.relu(-sum(mean(grad) * act)) (negative gradients only)
+        dir_threshold: Prediction threshold (LVEF %) determining polarity sign `d`
+                       for `cam_mode="dir_layercam"` (default 50.0).
     """
 
-    VALID_CAM_MODES = ("relu", "abs", "neg_relu")
+    VALID_CAM_MODES = ("dir_layercam", "relu", "abs", "neg_relu")
 
     def __init__(
         self,
         model: nn.Module,
-        target_layer: Optional[Union[nn.Module, str]] = None,
-        cam_mode: str = "relu",
+        target_layer: Optional[Union[nn.Module, str]] = "layer3",
+        cam_mode: str = "dir_layercam",
+        dir_threshold: float = 50.0,
     ) -> None:
         if cam_mode not in self.VALID_CAM_MODES:
             raise ValueError(
@@ -55,6 +62,7 @@ class GradCAM3D:
             )
         self.model = model
         self.cam_mode = cam_mode
+        self.dir_threshold = float(dir_threshold)
         self.target_layer = self._resolve_target_layer(target_layer)
 
         self.activations: Optional[torch.Tensor] = None
@@ -97,7 +105,15 @@ class GradCAM3D:
                 f"Model does not contain submodule path '{target_layer}'."
             )
 
-        # Automatic resolution for EchoNet architectures
+        # Automatic resolution for EchoNet architectures (default: layer3)
+        if hasattr(self.model, "backbone") and hasattr(self.model.backbone, "layer3"):
+            layer3 = getattr(self.model.backbone, "layer3")
+            if isinstance(layer3, nn.Module):
+                return layer3
+
+        if hasattr(self.model, "layer3") and isinstance(self.model.layer3, nn.Module):
+            return self.model.layer3
+
         if hasattr(self.model, "layer4") and isinstance(self.model.layer4, nn.Module):
             return self.model.layer4
 
@@ -113,7 +129,7 @@ class GradCAM3D:
 
         raise ValueError(
             "Could not automatically resolve target_layer. Please pass an explicit "
-            "nn.Module or layer name ('layer4', 'layer3')."
+            "nn.Module or layer name ('layer3', 'layer4')."
         )
 
     def _register_hooks(self) -> None:
@@ -160,22 +176,28 @@ class GradCAM3D:
         video: torch.Tensor,
         target_value: Optional[float] = None,
         cam_mode: Optional[str] = None,
+        dir_threshold: Optional[float] = None,
     ) -> torch.Tensor:
         """
-        Compute the 3D Grad-CAM heatmap for a single video clip.
+        Compute the 3D Grad-CAM / Directional LayerCAM heatmap for a single video clip.
 
         Args:
             video: Input video tensor of shape (1, 3, T, H, W) or (3, T, H, W).
             target_value: Optional scalar override. If None, the model's forward
                           prediction (scalar LVEF) is used as the backward target.
-            cam_mode: Optional polarity override ('relu', 'abs', 'neg_relu').
+            cam_mode: Optional polarity override ('dir_layercam', 'relu', 'abs', 'neg_relu').
                       Defaults to `self.cam_mode`.
+            dir_threshold: Optional polarity threshold override for 'dir_layercam'.
+                           Defaults to `self.dir_threshold`.
 
         Returns:
             Normalized 3D heatmap tensor of shape (T, H, W) with values in [0.0, 1.0].
         """
         heatmap, _ = self.generate_heatmap_with_prediction(
-            video, target_value=target_value, cam_mode=cam_mode
+            video,
+            target_value=target_value,
+            cam_mode=cam_mode,
+            dir_threshold=dir_threshold,
         )
         return heatmap
 
@@ -184,15 +206,19 @@ class GradCAM3D:
         video: torch.Tensor,
         target_value: Optional[float] = None,
         cam_mode: Optional[str] = None,
+        dir_threshold: Optional[float] = None,
     ) -> Tuple[torch.Tensor, float]:
         """
-        Compute the 3D Grad-CAM heatmap along with the predicted scalar LVEF.
+        Compute the 3D Grad-CAM / Directional LayerCAM heatmap along with the
+        predicted scalar LVEF.
 
         Args:
             video: Input video tensor of shape (1, 3, T, H, W) or (3, T, H, W).
             target_value: Optional target scalar for backward differentiation.
-            cam_mode: Optional polarity override ('relu', 'abs', 'neg_relu').
+            cam_mode: Optional polarity override ('dir_layercam', 'relu', 'abs', 'neg_relu').
                       Defaults to `self.cam_mode`.
+            dir_threshold: Optional polarity threshold override for 'dir_layercam'.
+                           Defaults to `self.dir_threshold`.
 
         Returns:
             Tuple of:
@@ -200,6 +226,9 @@ class GradCAM3D:
               - prediction: float scalar representing the predicted LVEF %
         """
         active_mode = self.cam_mode if cam_mode is None else cam_mode
+        active_dir_threshold = (
+            self.dir_threshold if dir_threshold is None else float(dir_threshold)
+        )
         if active_mode not in self.VALID_CAM_MODES:
             raise ValueError(
                 f"Unsupported cam_mode '{active_mode}'. Expected one of {self.VALID_CAM_MODES}."
@@ -258,7 +287,32 @@ class GradCAM3D:
         activations = self.activations
         gradients = self.gradients
 
-        # 1-3. Pool gradients, weight activations, and apply polarity mode
+        if active_mode == "dir_layercam":
+            # Spatial signed LayerCAM: sum_c(G * A) BEFORE any ReLU or abs
+            # (preserves elementwise sign cancellation across channels).
+            signed_map = torch.sum(gradients * activations, dim=1, keepdim=True)
+
+            # Trilinearly upsample signed map to original (T, H, W) resolution
+            signed_up = F.interpolate(
+                signed_map,
+                size=(orig_t, orig_h, orig_w),
+                mode="trilinear",
+                align_corners=False,
+            ).squeeze(0).squeeze(0)  # (T, H, W)
+
+            # Select directional polarity strictly from the model's own prediction y_hat
+            direction = -1.0 if predicted_ef_value < active_dir_threshold else 1.0
+            cam_pos = F.relu(direction * signed_up)
+            cam_max = cam_pos.max()
+
+            if float(cam_max.item()) <= 1e-8:
+                cam = torch.zeros_like(cam_pos)
+            else:
+                cam = cam_pos / (cam_max + 1e-8)
+
+            return cam.detach(), predicted_ef_value
+
+        # 1-3. Pool gradients, weight activations, and apply legacy polarity mode
         if active_mode == "abs":
             # Take absolute value of gradients and activations BEFORE pooling
             # and channel weighting so opposing signs cannot cancel out

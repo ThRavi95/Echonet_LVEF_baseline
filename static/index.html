@@ -240,10 +240,10 @@
 
           <div class="flex flex-col items-center gap-gutter-xs">
             <h2 class="font-title text-title-md text-on-surface">Drop an echocardiogram here</h2>
-            <p class="font-mono text-mono-sm text-on-surface-variant">.AVI · .MP4 · .MOV · .NPY (max 50 MB)</p>
+            <p class="font-mono text-mono-sm text-on-surface-variant">.AVI · .MP4 · .NPY (max 50 MB)</p>
           </div>
 
-          <input id="video-upload-input" type="file" accept=".avi,.mp4,.mov,.npy" class="sr-only">
+          <input id="video-upload-input" type="file" accept=".avi,.mp4,.npy" class="sr-only">
           <button id="btn-browse-study" type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-gutter-sm rounded-full bg-surface-container border border-outline-variant text-on-surface font-label text-label-lg transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
             Browse study
           </button>
@@ -367,6 +367,19 @@
               <span id="out-ef-value" class="font-mono text-mono-metric text-on-surface tabular-nums">--%</span>
               <span id="out-ase-label" class="font-title text-title-md text-on-surface-variant">--</span>
             </div>
+            <div id="out-calibration-row" hidden class="rounded-sm bg-surface-container-high border border-outline-variant px-gutter-md py-gutter-xs flex flex-wrap items-center justify-between gap-gutter-sm">
+              <span class="font-label text-label-sm text-on-surface-variant">VAL-Calibrated LVEF</span>
+              <span class="flex items-center gap-gutter-sm">
+                <span id="out-cal-ef-value" class="font-mono text-mono-sm text-on-surface tabular-nums">--%</span>
+                <span id="out-screening-status" class="font-label text-label-sm text-on-surface-variant">--</span>
+              </span>
+            </div>
+
+            <!-- Quality Gate Abstention Banner (shown when QC fails) -->
+            <div id="out-quality-warning" hidden class="rounded-sm bg-risk-moderate-container border border-risk-moderate/40 border-l-4 border-l-risk-moderate px-gutter-lg py-gutter-sm font-body text-body-sm text-on-risk-moderate-container" role="alert">
+              <span class="font-label text-label-sm font-semibold">Input Quality Warning: </span>
+              <span id="out-quality-reason"></span>
+            </div>
 
             <!-- Short plain-English clinical reason -->
             <p id="out-simple-reason" class="font-body text-body-md text-on-surface text-pretty">--</p>
@@ -469,14 +482,24 @@
 
           <div class="flex flex-wrap items-center gap-gutter-sm">
             <span class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-primary-container border border-outline-variant text-on-primary-container">
-              <span class="font-label text-label-sm text-on-surface-variant">Estimated LVEF:</span>
+              <span class="font-label text-label-sm text-on-surface-variant">4-Clip Overall:</span>
               <span id="xai-multiclip-ef" class="font-mono text-mono-sm tabular-nums">--%</span>
+            </span>
+            <span class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant text-on-surface">
+              <span id="xai-clip-label" class="font-label text-label-sm text-on-surface-variant">Explained Clip:</span>
+              <span id="xai-clip-ef" class="font-mono text-mono-sm tabular-nums">--%</span>
             </span>
             <span id="xai-regime-pill" class="inline-flex items-center px-gutter-md py-gutter-xs rounded-full bg-surface-container-high border border-outline-variant font-label text-label-sm text-on-surface-variant">
               Clean
             </span>
           </div>
         </header>
+
+        <!-- Quality Gate Abstention Banner (shown when QC fails) -->
+        <div id="xai-quality-warning" hidden class="rounded-sm bg-risk-moderate-container border border-risk-moderate/40 border-l-4 border-l-risk-moderate px-gutter-lg py-gutter-sm font-body text-body-sm text-on-risk-moderate-container" role="alert">
+          <span class="font-label text-label-sm font-semibold">Input Quality Warning: </span>
+          <span id="xai-quality-reason"></span>
+        </div>
 
         <!-- Synchronized Side-by-Side Media Panels -->
         <div class="grid grid-cols-1 md:grid-cols-2 gap-gutter-xl items-start">
@@ -563,19 +586,21 @@
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-gutter-xl">
           <!-- Card A: Test Set Performance -->
           <article class="rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <h3 class="font-title text-title-md text-on-surface">Test Set Performance</h3>
-              <span id="bm-test-n" class="font-mono text-mono-sm text-on-surface-variant">N = --</span>
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <h3 class="font-title text-title-md text-on-surface">EchoNet Internal Performance</h3>
+              <span id="bm-test-n" class="font-mono text-mono-sm text-on-surface-variant">TEST · N = --</span>
             </div>
+            <p id="bm-test-protocol" class="font-label text-label-sm text-on-surface-variant">Split: TEST · Clip mode: 4-clip average</p>
             <div id="bm-test-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-gutter-md"></div>
           </article>
 
           <!-- Card B: Focus Map Accuracy -->
           <article class="rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <h3 class="font-title text-title-md text-on-surface">Focus Map Accuracy</h3>
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <h3 class="font-title text-title-md text-on-surface">Faithful XAI (dir_layercam)</h3>
               <span id="bm-xai-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
             </div>
+            <p id="bm-xai-protocol" class="font-label text-label-sm text-on-surface-variant">Layer: layer3 · Mode: dir_layercam</p>
             <div id="bm-xai-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-gutter-md"></div>
           </article>
         </div>
@@ -586,6 +611,7 @@
             <h3 class="font-title text-title-md text-on-surface">Ultrasound Degradation Stress Test</h3>
             <span id="bm-deg-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
           </div>
+          <p id="bm-deg-protocol" class="font-label text-label-sm text-on-surface-variant">Split: TEST · Pre-normalization [0,1] degradation</p>
           <div class="overflow-x-auto">
             <table class="w-full text-left border-collapse">
               <thead>
@@ -599,6 +625,51 @@
                 </tr>
               </thead>
               <tbody id="bm-deg-tbody" class="font-mono text-mono-sm text-on-surface"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <!-- Dynamic Card D: Matched 4-Clip Calibration & Screening (shown when present) -->
+        <article id="bm-cal-card" hidden class="rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h3 class="font-title text-title-md text-on-surface">Matched 4-Clip Calibration &amp; ROC Screening</h3>
+            <span id="bm-cal-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
+          </div>
+          <p id="bm-cal-protocol" class="font-label text-label-sm text-on-surface-variant">Fit: VAL · Zero-shot eval: TEST · 4-clip clamped [10, 85]</p>
+          <div id="bm-cal-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-md"></div>
+        </article>
+
+        <!-- Dynamic Card E: CAMUS External Validation (shown when present) -->
+        <article id="bm-camus-card" hidden class="rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h3 class="font-title text-title-md text-on-surface">CAMUS External Validation</h3>
+            <span id="bm-camus-meta" class="font-mono text-mono-sm text-on-surface-variant">N = 500</span>
+          </div>
+          <p id="bm-camus-protocol" class="font-label text-label-sm text-on-surface-variant">Zero-shot external A4C NIfTI cohort · Calibration: EchoNet VAL</p>
+          <div id="bm-camus-grid" class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-md"></div>
+        </article>
+
+        <!-- Dynamic Card F: Joint Degradation + Faithful XAI (shown when present) -->
+        <article id="bm-joint-card" hidden class="rounded-md bg-surface-container-low border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <h3 class="font-title text-title-md text-on-surface">Joint Degradation + Faithful XAI</h3>
+            <span id="bm-joint-meta" class="font-mono text-mono-sm text-on-surface-variant">--</span>
+          </div>
+          <p id="bm-joint-protocol" class="font-label text-label-sm text-on-surface-variant">--</p>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b border-outline-variant font-label text-label-sm text-on-surface-variant">
+                  <th class="py-gutter-sm pr-gutter-md">Condition</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">MAE (%)</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">Cavity IoU</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">Wall IoU</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">Wall Hit</th>
+                  <th class="py-gutter-sm px-gutter-sm text-right">Edge ≤4px</th>
+                  <th class="py-gutter-sm pl-gutter-sm text-right">Out-of-Fan</th>
+                </tr>
+              </thead>
+              <tbody id="bm-joint-tbody" class="font-mono text-mono-sm text-on-surface"></tbody>
             </table>
           </div>
         </article>

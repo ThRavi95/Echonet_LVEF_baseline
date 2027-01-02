@@ -32,6 +32,7 @@ from src.data.rasterizer import rasterize_lv_mask
 from scripts.evaluate_xai_fidelity import (
     _summarize_ef_stratum,
     _summarize_mask_group,
+    compute_peak_artifact_flags,
     interpolate_temporal_slice,
 )
 
@@ -196,7 +197,7 @@ def test_clinical_report_generator():
     assert rep_normal["fidelity"]["spurious_attention_warning"] is False
     assert "Normal LV Systolic Function" in rep_normal["markdown_report"]
 
-    # Case 2: Severe LVEF (24%) with Low Fidelity (IoU = 0.15) -> ICD alert + spurious warning
+    # Case 2: Severe LVEF (24%) with Low Fidelity (IoU = 0.15) -> screening alerts + spurious warning
     rep_severe = gen.generate_report(
         patient_id="0X002",
         predicted_ef=24.0,
@@ -208,7 +209,30 @@ def test_clinical_report_generator():
     assert rep_severe["classification"]["severity"] == "Severe"
     assert rep_severe["fidelity"]["fidelity_level"] == "Low Anatomical Fidelity"
     assert rep_severe["fidelity"]["spurious_attention_warning"] is True
-    assert len(rep_severe["clinical_alerts"]) >= 2  # ICD warning + Low fidelity warning
+    assert len(rep_severe["clinical_alerts"]) >= 2  # <35% + <30% + low fidelity flags
+    # Research-safe wording check: no prescriptive ICD/GDMT/hospitalization commands
+    combined_text = (rep_severe["narrative"] + " " + " ".join(rep_severe["clinical_alerts"])).lower()
+    assert "4-pillar gdmt" not in combined_text
+    assert "hospitalization threshold" not in combined_text
+    assert "primary prevention criteria for implantable" not in combined_text
+    assert "±4.2%" in rep_severe["narrative"]
+    assert "-10.2%" in rep_severe["narrative"] and "+11.8%" in rep_severe["narrative"]
+
+    # Case 3: No ground-truth masks -> omit "Explanation fidelity unverified"
+    rep_live = gen.generate_report(patient_id="LIVE_01", predicted_ef=55.0)
+    assert "explanation fidelity unverified" not in rep_live["narrative"].lower()
+    assert "explanation fidelity unverified" not in rep_live["markdown_report"].lower()
+
+    # Case 4: Quality warning abstention copy
+    rep_qc = gen.generate_report(
+        patient_id="BAD_01",
+        predicted_ef=48.0,
+        quality_warning=True,
+        quality_reason="Blank input detected.",
+    )
+    assert rep_qc["quality_warning"] is True
+    assert any("ABSTENTION" in a for a in rep_qc["clinical_alerts"])
+    assert "abstention" in rep_qc["narrative"].lower()
 
 
 def test_lvef_estimator_pipeline(tmp_path=None):
@@ -390,6 +414,160 @@ def test_gradcam3d_cam_modes_and_layer_resolution():
         raise AssertionError("Expected ValueError for invalid cam_mode")
     except ValueError:
         pass
+
+
+def test_dir_layercam_default_sign_flip_and_zero_guard():
+    """Verify dir_layercam defaults to layer3, flips sign at 50%, preserves cancellation, and guards zeros."""
+    model = EchoNetR2Plus1D(pretrained=False)
+    with GradCAM3D(model=model) as gc_def:
+        assert gc_def.cam_mode == "dir_layercam"
+        assert gc_def.target_layer is model.backbone.layer3
+
+    # Deterministic spatial signed map S = sum_c(G * A)
+    # Left half: positive (+2.0), Right half: negative (-3.0)
+    class _DirLayerCamModel3C(nn.Module):
+        def __init__(self, bias_val: float):
+            super().__init__()
+            self.layer3 = nn.Conv3d(3, 2, kernel_size=1, bias=False)
+            with torch.no_grad():
+                self.layer3.weight.zero_()
+                self.layer3.weight[0, 0, 0, 0, 0] = 1.0
+                self.layer3.weight[1, 1, 0, 0, 0] = 1.0
+            self.bias = nn.Parameter(torch.tensor(bias_val, dtype=torch.float32))
+
+        def forward(self, x):
+            feat = self.layer3(x)
+            # Direct spatial sensitivity: G0 = +1, G1 = -1 -> S = A0 - A1
+            return (feat[:, 0] - feat[:, 1]).mean(dim=(1, 2, 3)) + self.bias
+
+    x_vid = torch.zeros(1, 3, 4, 8, 8)
+    x_vid[0, 0, :, :, :4] = 3.0   # left: A0=3, A1=1 -> S = +2
+    x_vid[0, 1, :, :, :4] = 1.0
+    x_vid[0, 0, :, :, 4:] = 1.0   # right: A0=1, A1=4 -> S = -3
+    x_vid[0, 1, :, :, 4:] = 4.0
+
+    # Case 1: y_hat >= 50.0 -> d = +1 -> left half active, right half zero
+    m_high = _DirLayerCamModel3C(bias_val=60.0)
+    with GradCAM3D(model=m_high, target_layer="layer3", cam_mode="dir_layercam", dir_threshold=50.0) as gc_hi:
+        hm_hi, pred_hi = gc_hi.generate_heatmap_with_prediction(x_vid)
+        assert pred_hi >= 50.0
+        assert float(hm_hi[:, :, :2].mean()) > 0.9
+        assert float(hm_hi[:, :, 6:].max()) == 0.0
+
+    # Case 2: y_hat < 50.0 -> d = -1 -> right half active, left half zero
+    m_low = _DirLayerCamModel3C(bias_val=30.0)
+    with GradCAM3D(model=m_low, target_layer="layer3", cam_mode="dir_layercam", dir_threshold=50.0) as gc_lo:
+        hm_lo, pred_lo = gc_lo.generate_heatmap_with_prediction(x_vid)
+        assert pred_lo < 50.0
+        assert float(hm_lo[:, :, 6:].mean()) > 0.9
+        assert float(hm_lo[:, :, :2].max()) == 0.0
+
+    # Case 3: Exact zero-map guard when max <= 1e-8
+    x_zero = torch.zeros(1, 3, 4, 8, 8)
+    with GradCAM3D(model=m_high, target_layer="layer3", cam_mode="dir_layercam") as gc_zero:
+        hm_z = gc_zero.generate_heatmap(x_zero)
+        assert hm_z.shape == (4, 8, 8)
+        assert torch.all(hm_z == 0.0)
+        assert torch.all(torch.isfinite(hm_z))
+
+
+def test_peak_artifact_flags():
+    """Verify border_peak (<=4px) and out_of_fan_peak (fan<=0.02) detection."""
+    fan = np.zeros((112, 112), dtype=np.float32)
+    fan[20:90, 20:90] = 0.5  # valid sector inside center
+
+    hm_edge = np.zeros((112, 112), dtype=np.float32)
+    hm_edge[2, 50] = 1.0  # within 4px border AND outside fan
+    f_edge = compute_peak_artifact_flags(hm_edge, fan, border_px=4, fan_threshold=0.02)
+    assert f_edge["border_peak"] == 1
+    assert f_edge["out_of_fan_peak"] == 1
+
+    hm_center = np.zeros((112, 112), dtype=np.float32)
+    hm_center[50, 50] = 1.0  # inside fan and far from border
+    f_center = compute_peak_artifact_flags(hm_center, fan, border_px=4, fan_threshold=0.02)
+    assert f_center["border_peak"] == 0
+    assert f_center["out_of_fan_peak"] == 0
+
+
+def test_inference_clamping_calibration_and_quality_gate():
+    """Verify [10, 85] clamping, dynamic calibration + fallback, and QC abstention."""
+    import json
+    import tempfile
+    from src.inference import LVEFEstimator
+
+    model = EchoNetR2Plus1D(pretrained=False)
+    # Push regression head bias very high to verify consistent [10.0, 85.0] clamping
+    with torch.no_grad():
+        for m in model.backbone.fc.modules():
+            if isinstance(m, nn.Linear):
+                m.weight.zero_()
+                m.bias.fill_(150.0)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ckpt_path = os.path.join(tmpdir, "high_bias.pt")
+        torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
+
+        # Blank / non-sector video (all zeros) -> must trigger QC warning & abstention
+        blank_path = os.path.join(tmpdir, "blank.npy")
+        np.save(blank_path, np.zeros((64, 112, 112, 3), dtype=np.uint8))
+
+        missing_cal = os.path.join(tmpdir, "does_not_exist.json")
+        est = LVEFEstimator(
+            checkpoint_path=ckpt_path,
+            device="cpu",
+            num_clips=2,
+            calibration_path=missing_cal,
+        )
+
+        # Missing calibration JSON -> fallback calibration_available=False, calibrated_lvef=None
+        pred = est.predict(blank_path)
+        assert pred["overall_lvef"] == 85.0
+        assert pred["predicted_lvef"] == 85.0
+        assert pred["calibration_available"] is False
+        assert pred["calibrated_lvef"] is None
+        assert pred["quality_warning"] is True
+        assert pred["quality_reason"]
+
+        det = est.explain_detailed(blank_path)
+        assert det["overall_lvef"] == 85.0
+        assert det["explained_clip_lvef"] == 85.0
+        assert det["clip_index"] in (0, 1)
+        assert det["start_frame"] == 0
+        assert det["target_layer"] == "layer3"
+        assert det["cam_mode"] == "dir_layercam"
+        assert det["quality_warning"] is True
+        assert det["spatial_focus"]["anatomical_region"] == "Unverified / Low-Quality Input"
+        assert det["calibration_available"] is False
+        assert det["calibrated_lvef"] is None
+
+        # Present calibration JSON -> dynamically loads slope/intercept & screening flags
+        cal_path = os.path.join(tmpdir, "calibration_4clip.json")
+        with open(cal_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "protocol": {"calibration_fit_split": "VAL"},
+                    "calibration_params": {
+                        "slope": 0.5,
+                        "intercept": 10.0,
+                        "clip_min": 10.0,
+                        "clip_max": 85.0,
+                    },
+                    "youden_cutoffs_raw": {"ef_lt_50": 54.0, "ef_lt_40": 48.0, "ef_lt_35": 44.0},
+                    "youden_cutoffs_calibrated": {"ef_lt_50": 53.0, "ef_lt_40": 47.0, "ef_lt_35": 43.0},
+                },
+                f,
+            )
+        est_cal = LVEFEstimator(
+            checkpoint_path=ckpt_path,
+            device="cpu",
+            num_clips=2,
+            calibration_path=cal_path,
+        )
+        pred_cal = est_cal.predict(blank_path)
+        assert pred_cal["calibration_available"] is True
+        assert np.isclose(pred_cal["calibrated_lvef"], 52.5, atol=0.1)  # 0.5*85 + 10 = 52.5
+        assert pred_cal["screening_flags"]["ef_lt_50"]["screen_positive_calibrated"] is True
+        assert pred_cal["screening_flags"]["ef_lt_40"]["screen_positive_calibrated"] is False
 
 
 def test_myocardial_wall_mask_and_top_k_metrics():

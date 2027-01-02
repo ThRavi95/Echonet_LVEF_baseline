@@ -364,22 +364,58 @@ def _summarize_mask_group(records: List[Dict[str, Any]], prefix: str = "") -> Di
     }
 
 
+def compute_peak_artifact_flags(
+    heatmap_2d: np.ndarray,
+    fan_map_2d: np.ndarray,
+    border_px: int = 4,
+    fan_threshold: float = 0.02,
+) -> Dict[str, int]:
+    """
+    Flag whether the argmax peak of a 2D saliency slice lands:
+      - within ``border_px`` pixels of any frame edge (`border_peak`)
+      - outside the active ultrasound fan where max(t, c) <= ``fan_threshold`` (`out_of_fan_peak`)
+    """
+    h_dim, w_dim = heatmap_2d.shape
+    peak_r, peak_c = np.unravel_index(int(np.argmax(heatmap_2d)), heatmap_2d.shape)
+    is_border = (
+        peak_r < border_px
+        or peak_r >= h_dim - border_px
+        or peak_c < border_px
+        or peak_c >= w_dim - border_px
+    )
+    is_out_of_fan = float(fan_map_2d[peak_r, peak_c]) <= fan_threshold
+    return {
+        "border_peak": int(is_border),
+        "out_of_fan_peak": int(is_out_of_fan),
+    }
+
+
 def _summarize_ef_stratum(records: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Summarize LVEF error and both cavity + myocardial wall metrics for an EF stratum."""
+    """Summarize LVEF error, artifact peak rates, and cavity + myocardial wall metrics."""
     if not records:
         return {
             "count": 0,
             "mean_absolute_error_lvef": None,
             "rmse_lvef": None,
+            "border_peak_rate": None,
+            "out_of_fan_peak_rate": None,
             "cavity_metrics": _summarize_mask_group([], prefix=""),
             "myocardial_wall_metrics": _summarize_mask_group([], prefix="Wall_"),
         }
 
     ef_errors = np.array([r["EF_Abs_Error"] for r in records], dtype=np.float64)
+    border_vals = [
+        r["Mean_Border_Peak"] for r in records if "Mean_Border_Peak" in r
+    ]
+    out_fan_vals = [
+        r["Mean_Out_Of_Fan_Peak"] for r in records if "Mean_Out_Of_Fan_Peak" in r
+    ]
     return {
         "count": len(records),
         "mean_absolute_error_lvef": float(np.mean(ef_errors)),
         "rmse_lvef": float(np.sqrt(np.mean(ef_errors ** 2))),
+        "border_peak_rate": float(np.mean(border_vals)) if border_vals else None,
+        "out_of_fan_peak_rate": float(np.mean(out_fan_vals)) if out_fan_vals else None,
         "cavity_metrics": _summarize_mask_group(records, prefix=""),
         "myocardial_wall_metrics": _summarize_mask_group(records, prefix="Wall_"),
     }
@@ -513,13 +549,17 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     model = load_model_checkpoint(args.checkpoint, device)
     print(f"[*] Successfully loaded EchoNetR2Plus1D model.")
 
-    # 4. Initialize 3D Grad-CAM
+    # 4. Initialize 3D Grad-CAM / Directional LayerCAM
     grad_cam = GradCAM3D(
         model=model,
         target_layer=args.target_layer,
         cam_mode=args.cam_mode,
+        dir_threshold=args.dir_threshold,
     )
-    print(f"[*] GradCAM3D initialized: target_layer='{args.target_layer}', cam_mode='{args.cam_mode}'.")
+    print(
+        f"[*] GradCAM3D initialized: target_layer='{args.target_layer}', "
+        f"cam_mode='{args.cam_mode}', dir_threshold={args.dir_threshold}."
+    )
     if args.top_k is not None:
         print(f"[*] Binarization mode: top_k_fraction={args.top_k}")
     else:
@@ -587,18 +627,31 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             skipped_count += 1
             continue
 
-        # Run 3D Grad-CAM
+        # Run 3D Grad-CAM / Directional LayerCAM
         try:
             heatmap_3d, pred_ef = grad_cam.generate_heatmap_with_prediction(
-                video_tensor, cam_mode=args.cam_mode
+                video_tensor,
+                cam_mode=args.cam_mode,
+                dir_threshold=args.dir_threshold,
             )
         except Exception:
             skipped_count += 1
             continue
 
+        # Reconstruct un-normalized video clip [0, 1] for fan mask & visualizations
+        raw_clip = video_tensor.squeeze(0).permute(1, 2, 3, 0).cpu().numpy()
+        raw_clip = np.clip(raw_clip * 0.18 + 0.12, 0.0, 1.0)
+        fan_map = raw_clip.max(axis=(0, 3))  # (H, W)
+
         # Slice 2D heatmaps at ED and ES
         heatmap_ed = heatmap_3d[t_ed].detach().cpu().numpy()
         heatmap_es = interpolate_temporal_slice(heatmap_3d, t_es)
+
+        # Peak edge / out-of-fan sanity flags
+        ed_flags = compute_peak_artifact_flags(heatmap_ed, fan_map, border_px=4, fan_threshold=0.02)
+        es_flags = compute_peak_artifact_flags(heatmap_es, fan_map, border_px=4, fan_threshold=0.02)
+        mean_border_peak = (ed_flags["border_peak"] + es_flags["border_peak"]) / 2.0
+        mean_out_of_fan_peak = (ed_flags["out_of_fan_peak"] + es_flags["out_of_fan_peak"]) / 2.0
 
         # Build dilated LV cavity + myocardial wall ring masks
         ed_wall_mask = build_myocardial_ring_mask(ed_mask, dilation_px=6)
@@ -661,14 +714,17 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             "ED_Wall_Energy_Fraction": round(wall_metrics_ed["energy_fraction"], 4),
             "ES_Wall_Energy_Fraction": round(wall_metrics_es["energy_fraction"], 4),
             "Mean_Wall_Energy_Fraction": round(wall_mean_energy, 4),
+            "ED_Border_Peak": int(ed_flags["border_peak"]),
+            "ES_Border_Peak": int(es_flags["border_peak"]),
+            "Mean_Border_Peak": round(mean_border_peak, 4),
+            "ED_Out_Of_Fan_Peak": int(ed_flags["out_of_fan_peak"]),
+            "ES_Out_Of_Fan_Peak": int(es_flags["out_of_fan_peak"]),
+            "Mean_Out_Of_Fan_Peak": round(mean_out_of_fan_peak, 4),
         }
         per_patient_records.append(record)
 
         # Save visualization if requested
         if args.save_visualizations and vis_saved < args.vis_count:
-            # Reconstruct un-normalized video frames for visualization
-            raw_clip = video_tensor.squeeze(0).permute(1, 2, 3, 0).cpu().numpy()
-            raw_clip = np.clip(raw_clip * 0.18 + 0.12, 0.0, 1.0)
             ed_frame_img = raw_clip[t_ed]
             t_es_int = int(round(t_es))
             es_frame_img = raw_clip[min(t_es_int, 31)]
@@ -705,9 +761,18 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     if len(per_patient_records) == 0:
         raise RuntimeError("No test videos could be evaluated. Check dataset paths and annotations.")
 
-    # 6. Aggregate population statistics (cavity + myocardial wall + EF strata)
+    # 6. Aggregate population statistics (cavity + myocardial wall + peak flags + EF strata)
     ef_errors = np.array([r["EF_Abs_Error"] for r in per_patient_records], dtype=np.float64)
+    border_peak_rate = float(np.mean([r["Mean_Border_Peak"] for r in per_patient_records]))
+    out_of_fan_peak_rate = float(np.mean([r["Mean_Out_Of_Fan_Peak"] for r in per_patient_records]))
+    ed_border_peak_rate = float(np.mean([r["ED_Border_Peak"] for r in per_patient_records]))
+    es_border_peak_rate = float(np.mean([r["ES_Border_Peak"] for r in per_patient_records]))
+    ed_out_of_fan_rate = float(np.mean([r["ED_Out_Of_Fan_Peak"] for r in per_patient_records]))
+    es_out_of_fan_rate = float(np.mean([r["ES_Out_Of_Fan_Peak"] for r in per_patient_records]))
+
     cavity_summary = _summarize_mask_group(per_patient_records, prefix="")
+    cavity_summary["overall_fidelity"]["border_peak_rate"] = border_peak_rate
+    cavity_summary["overall_fidelity"]["out_of_fan_peak_rate"] = out_of_fan_peak_rate
     wall_summary = _summarize_mask_group(per_patient_records, prefix="Wall_")
     wall_summary["dilation_px"] = 6
 
@@ -719,6 +784,10 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "evaluation_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "target_layer": args.target_layer,
         "cam_mode": args.cam_mode,
+        "dir_threshold": args.dir_threshold,
+        "clip_protocol": "single_phase_aligned_clip_centered_ED_ES",
+        "num_frames": 32,
+        "stride": 2,
         "total_test_samples": len(eval_df),
         "evaluated_samples": len(per_patient_records),
         "skipped_samples": skipped_count,
@@ -727,6 +796,18 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "myocardial_dilation_px": 6,
         "mean_absolute_error_lvef": float(np.mean(ef_errors)),
         "rmse_lvef": float(np.sqrt(np.mean(ef_errors ** 2))),
+        "border_peak_rate": border_peak_rate,
+        "out_of_fan_peak_rate": out_of_fan_peak_rate,
+        "peak_artifact_rates": {
+            "border_px": 4,
+            "fan_threshold": 0.02,
+            "border_peak_rate": border_peak_rate,
+            "ed_border_peak_rate": ed_border_peak_rate,
+            "es_border_peak_rate": es_border_peak_rate,
+            "out_of_fan_peak_rate": out_of_fan_peak_rate,
+            "ed_out_of_fan_peak_rate": ed_out_of_fan_rate,
+            "es_out_of_fan_peak_rate": es_out_of_fan_rate,
+        },
         "ed_metrics": cavity_summary["ed_metrics"],
         "es_metrics": cavity_summary["es_metrics"],
         "overall_fidelity": cavity_summary["overall_fidelity"],
@@ -766,6 +847,7 @@ def run_xai_fidelity_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     print("-" * 70)
     print(f"  Myocardial Wall (+6px) IoU: {wov['iou_mean']:.4f} | Dice: {wov['dice_mean']:.4f}")
     print(f"  Myocardial Wall Hit / Eng:  {wov['pointing_game_accuracy']*100:.1f}% | Energy: {wov['energy_fraction_mean']*100:.1f}%")
+    print(f"  Border Peak (<=4px) Rate:   {border_peak_rate*100:.2f}% | Out-of-Fan Peak Rate: {out_of_fan_peak_rate*100:.2f}%")
     print("-" * 70)
     print(f"  EF Strata Counts:           Normal(>=50)={summary_metrics['normal_ef_metrics']['count']} | Mild(40-50)={summary_metrics['mild_ef_metrics']['count']} | Reduced(<40)={summary_metrics['reduced_ef_metrics']['count']}")
     print("=" * 70)
@@ -805,22 +887,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output_name",
         type=str,
-        default="xai_metrics.json",
-        help="Output JSON filename inside --output_dir (default: xai_metrics.json).",
+        default="xai_metrics_dir_layercam.json",
+        help="Output JSON filename inside --output_dir (default: xai_metrics_dir_layercam.json).",
     )
     parser.add_argument(
         "--target_layer",
         type=str,
-        default="layer4",
+        default="layer3",
         choices=["layer4", "layer3"],
-        help="Target R(2+1)D-18 block for Grad-CAM hooks ('layer4' or 'layer3').",
+        help="Target R(2+1)D-18 block for Grad-CAM / LayerCAM hooks (default: 'layer3').",
     )
     parser.add_argument(
         "--cam_mode",
         type=str,
-        default="relu",
-        choices=["relu", "abs", "neg_relu"],
-        help="Grad-CAM polarity mode ('relu', 'abs', or 'neg_relu').",
+        default="dir_layercam",
+        choices=["dir_layercam", "relu", "abs", "neg_relu"],
+        help="Attribution polarity mode (default: 'dir_layercam').",
+    )
+    parser.add_argument(
+        "--dir_threshold",
+        type=float,
+        default=50.0,
+        help="LVEF prediction threshold (%) determining polarity sign for dir_layercam (default: 50.0).",
     )
     parser.add_argument(
         "--threshold",
